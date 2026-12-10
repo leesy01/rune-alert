@@ -430,6 +430,8 @@ def read_exp(full, band):
 
 
 STATS_PATH = APP_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
+HISTORY_PATH = APP_DIR / "history.json"   # 날짜별 사냥 기록 {"2026-12-10": {...}}
+HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds")
 
 
 def today_str():
@@ -442,6 +444,11 @@ class HuntStats:
     FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda")
 
     def __init__(self):
+        self.history = {}
+        try:
+            self.history = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
         self.clear()
         self.load()
 
@@ -461,6 +468,9 @@ class HuntStats:
     def load(self):
         try:
             d = json.loads(STATS_PATH.read_text(encoding="utf-8"))
+            if d.get("date") and d["date"] != today_str() and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) > 0:
+                self.history[d["date"]] = {k: d.get(k, 0) for k in HISTORY_KEYS}   # 앱을 끈 채 날이 바뀜
+                self.save_history()
             if d.get("date") == today_str():
                 for k in self.FIELDS:
                     if k in d:
@@ -474,10 +484,33 @@ class HuntStats:
                                              ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
+        if self.hunt_seconds or self.gained_pct or self.date in self.history:
+            self.history[self.date] = {k: getattr(self, k) for k in HISTORY_KEYS}
+            self.save_history()
+
+    def save_history(self):
+        try:
+            keep = dict(sorted(self.history.items())[-400:])     # 1년 남짓만
+            HISTORY_PATH.write_text(json.dumps(keep, ensure_ascii=False, indent=1), encoding="utf-8")
+            self.history = keep
+        except Exception:
+            pass
+
+    def recent(self, days=7):
+        """최근 days일 [(날짜, 기록 dict 또는 None)], 오늘부터. 오늘은 지금 값."""
+        import datetime
+        today = datetime.date.today()
+        out = []
+        for i in range(days):
+            d = (today - datetime.timedelta(days=i)).isoformat()
+            rec = {k: getattr(self, k) for k in HISTORY_KEYS} if i == 0 else self.history.get(d)
+            out.append((d, rec))
+        return out
 
     def roll_day(self):
-        """날짜가 바뀌었으면 초기화. 바뀌었으면 True."""
+        """날짜가 바뀌었으면 어제 기록을 남기고 초기화. 바뀌었으면 True."""
         if self.date != today_str():
+            self.save()                     # 어제 날짜로 history 에 남김
             self.reset()
             return True
         return False
@@ -1073,6 +1106,26 @@ class App:
             sub.pack(anchor="w", padx=10, pady=(0, 5))
             self.stat_values[key] = (val, sub)
 
+        # --- 최근 7일
+        card = self.card(self.right)
+        ctk.CTkLabel(card, text="최근 7일", font=f(12, True), text_color=C["text"]).pack(anchor="w", padx=14, pady=(10, 4))
+        tbl = ctk.CTkFrame(card, fg_color="transparent")
+        tbl.pack(fill="x", padx=14, pady=(0, 10))
+        for col, (w, name) in enumerate(((78, "날짜"), (78, "사냥 시간"), (70, "경험치"), (110, ""))):
+            tbl.grid_columnconfigure(col, minsize=w)
+            ctk.CTkLabel(tbl, text=name, font=f(10), text_color=C["sub"], height=16).grid(row=0, column=col, sticky="w")
+        self.hist_rows = []
+        for r_ in range(7):
+            cells = [ctk.CTkLabel(tbl, text="", font=f(11, r_ == 0), text_color=C["text"], height=22, anchor="w")
+                     for _ in range(3)]
+            for col, c in enumerate(cells):
+                c.grid(row=r_ + 1, column=col, sticky="w")
+            bar = ctk.CTkProgressBar(tbl, width=104, height=6, corner_radius=3, fg_color=C["field"],
+                                     progress_color=C["accent"])
+            bar.grid(row=r_ + 1, column=3, sticky="w")
+            self.hist_rows.append((cells, bar))
+        self.hist_shown = 0.0
+
         # --- 시작 버튼
         self.toggle_btn = ctk.CTkButton(self.left, text="감시 시작", height=48, corner_radius=24,
                                         font=f(16, True), fg_color=C["accent"],
@@ -1163,6 +1216,7 @@ class App:
             self.detail.configure(text=detail)
 
     def reset_stats(self):
+        self.hist_shown = 0.0
         self.stats.reset()
         self.stats.save()
         self.show_stats(None)
@@ -1186,6 +1240,25 @@ class App:
         if snap["levels"]:
             parts.append(f"레벨업 {snap['levels']}번!")
         self.level_label.configure(text=" · ".join(parts))
+        if time.time() - self.hist_shown > 5:
+            self.show_history()
+
+    def show_history(self):
+        self.hist_shown = time.time()
+        rows = self.stats.recent(7)
+        top = max([rec["gained_pct"] for _, rec in rows if rec] + [0.001])
+        days = "월화수목금토일"
+        import datetime
+        for i, ((d, rec), (cells, bar)) in enumerate(zip(rows, self.hist_rows)):
+            dt = datetime.date.fromisoformat(d)
+            name = "오늘" if i == 0 else ("어제" if i == 1 else f"{dt.month}/{dt.day} ({days[dt.weekday()]})")
+            played = rec and (rec["hunt_seconds"] or rec["gained_pct"])
+            color = C["text"] if played else C["gray"]
+            cells[0].configure(text=name, text_color=C["accent_text"] if i == 0 else color)
+            cells[1].configure(text=fmt_duration(rec["hunt_seconds"]) if played else "-", text_color=color)
+            cells[2].configure(text=f"+{rec['gained_pct']:.2f}%" if played else "-", text_color=color)
+            bar.set(max(0.03, rec["gained_pct"] / top) if played else 0)
+            bar.configure(progress_color=C["accent"] if played else C["field"])   # 기록 없는 날은 점도 안 보이게
 
     # ---- 버프 알림 줄
     def build_row(self, parent, f, label, enabled, on_toggle, on_edit, badge=None):

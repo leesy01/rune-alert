@@ -3,3 +3,4 @@ __pycache__/
 # 개인 기록·설정 (PC마다 다름)
 today.json
 config.json
+history.json
