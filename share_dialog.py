@@ -1,7 +1,7 @@
 """'화면 공유' 창: 감시할 창(또는 모니터)을 미리보기와 함께 고른다.
 
 - 기본 공유: 창을 직접 본다 (다른 창에 가려져도 됨, Windows 그래픽 캡처)
-- 호환 공유: 화면에 보이는 그대로 본다 (기본 공유가 안 될 때)
+- 호환 공유: 고른 모니터에 보이는 그대로 본다 (기본 공유가 안 될 때)
 """
 
 import ctypes
@@ -19,7 +19,7 @@ shell32 = ctypes.windll.shell32
 MODES = {"기본 공유": "wgc", "호환 공유": "screen"}
 MODE_HELP = {
     "wgc": "게임 창을 직접 봐요. 다른 창에 가려져도 괜찮아요.",
-    "screen": "화면에 보이는 그대로 봐요. 기본 공유가 안 될 때 써 보세요 (창을 가리면 안 돼요).",
+    "screen": "고른 모니터에 보이는 그대로 봐요. 기본 공유가 안 될 때 써 보세요 (메이플을 가리면 안 돼요).",
 }
 
 
@@ -115,7 +115,7 @@ class ShareDialog(ctk.CTkToplevel):
     """결과: self.result = (대상 dict, 방식 'wgc'|'screen', 기억하기 bool) 또는 None."""
 
     def __init__(self, master, colors, font_name, sources, current, mode, remember,
-                 maple_frame=None, is_maple=lambda s: False):
+                 maple_frame=None, is_maple=lambda s: False, maple_monitor=None):
         super().__init__(master, fg_color=colors["bg"])
         self.C, self.FONT = colors, font_name
         self.sources = sources
@@ -136,94 +136,145 @@ class ShareDialog(ctk.CTkToplevel):
 
         self.mode_btn = ctk.CTkSegmentedButton(
             self, values=list(MODES), font=f(12), height=32, corner_radius=16,
-            selected_color=C["pink"], selected_hover_color=C["pink_hover"],
-            unselected_color="#FBF3F0", unselected_hover_color=C["pink_soft"],
-            fg_color="#FBF3F0", text_color=C["text"], command=self.on_mode)
+            selected_color=C["accent"], selected_hover_color=C["accent_hover"],
+            unselected_color=C["field"], unselected_hover_color=C["accent_soft"],
+            fg_color=C["field"], text_color=C["text"], command=self.on_mode)
         self.mode_btn.set(next(k for k, v in MODES.items() if v == mode))
         self.mode_btn.pack(anchor="w", padx=22)
         self.mode_help = ctk.CTkLabel(self, text=MODE_HELP[mode], font=f(11), text_color=C["sub"])
         self.mode_help.pack(anchor="w", padx=24, pady=(4, 10))
 
-        ctk.CTkLabel(self, text="공유할 창을 골라주세요", font=f(17, True),
-                     text_color=C["text"]).pack(anchor="w", padx=22, pady=(4, 10))
-
-        # --- 메이플 (추천)
-        maple_idx = next((i for i, s in enumerate(sources) if is_maple(s)), None)
-        self.thumb_jobs = []
-        if maple_idx is not None:
-            s = sources[maple_idx]
-            card = ctk.CTkFrame(self, fg_color=C["card"], corner_radius=16, border_width=1,
-                                border_color=C["line"])
-            card.pack(fill="x", padx=22, pady=(0, 12))
-            thumb = ctk.CTkLabel(card, text="", width=220, height=124)
-            thumb.pack(side="left", padx=12, pady=12)
-            self.thumb_jobs.append((thumb, s, (220, 124), maple_frame))
-            mid = ctk.CTkFrame(card, fg_color="transparent")
-            mid.pack(side="left", fill="x", expand=True, padx=4)
-            line = ctk.CTkFrame(mid, fg_color="transparent")
-            line.pack(anchor="w")
-            self._icon_label(line, s, 22).pack(side="left", padx=(0, 6))
-            ctk.CTkLabel(line, text="MapleStory", font=f(15, True), text_color=C["text"]).pack(side="left")
-            ctk.CTkLabel(line, text=" 메이플 ", font=f(10, True), text_color="#FFFFFF", fg_color=C["pink"],
-                         corner_radius=8, height=20).pack(side="left", padx=8)
-            ctk.CTkLabel(mid, text=s.get("exe", ""), font=f(10), text_color=C["sub"]).pack(anchor="w", pady=(2, 0))
-            self._mark(card, maple_idx).pack(side="right", padx=16)
-            self._clickable(card, maple_idx)
-
-        # --- 다른 창
-        ctk.CTkLabel(self, text="다른 창", font=f(12, True), text_color=C["text"]).pack(anchor="w", padx=22, pady=(2, 6))
-        lst = ctk.CTkScrollableFrame(self, fg_color=C["card"], corner_radius=16, border_width=1,
-                                     border_color=C["line"], width=430, height=210,
-                                     scrollbar_button_color=C["pink_soft"],
-                                     scrollbar_button_hover_color=C["pink"])
-        lst.pack(fill="x", padx=22)
-        for i, s in enumerate(sources):
-            if i == maple_idx:
-                continue
-            row = ctk.CTkFrame(lst, fg_color="transparent", corner_radius=12)
-            row.pack(fill="x", pady=2)
-            thumb = ctk.CTkLabel(row, text="", width=96, height=54)
-            thumb.pack(side="left", padx=(6, 10), pady=6)
-            if s["kind"] == "window":
-                self.thumb_jobs.append((thumb, s, (96, 54), None))
-                self._icon_label(row, s, 18).pack(side="left", padx=(0, 6))
-                title = s["title"] if len(s["title"]) <= 24 else s["title"][:23] + "…"
-                if s.get("minimized"):
-                    title += " (최소화됨)"
-            else:
-                self.thumb_jobs.append((thumb, s, (96, 54), None))
-                title = f"모니터 {s['index']} 전체 화면"
-            names = ctk.CTkFrame(row, fg_color="transparent")
-            names.pack(side="left")
-            ctk.CTkLabel(names, text=title, font=f(12, True), text_color=C["text"], height=18).pack(anchor="w")
-            sub = s.get("exe", "") if s["kind"] == "window" else s.get("size", "")
-            ctk.CTkLabel(names, text=sub, font=f(10), text_color=C["sub"], height=14).pack(anchor="w")
-            self._mark(row, i).pack(side="right", padx=10)
-            self._clickable(row, i)
+        self.maple_idx = next((i for i, s in enumerate(sources) if is_maple(s)), None)
+        self.maple_frame = maple_frame
+        self.maple_monitor = maple_monitor
+        self.body = ctk.CTkFrame(self, fg_color="transparent")
+        self.body.pack(fill="x")
+        self.picked = {"wgc": None, "screen": None}     # 방식마다 고른 것
+        if current is not None:
+            self.picked["screen" if sources[current]["kind"] == "monitor" else "wgc"] = current
+        self.mode = mode
 
         # --- 아래
         foot = ctk.CTkFrame(self, fg_color="transparent")
         foot.pack(fill="x", padx=22, pady=16)
         self.remember = ctk.CTkCheckBox(foot, text="이 설정 기억하기", font=f(12), text_color=C["text"],
-                                        fg_color=C["pink"], hover_color=C["pink_hover"],
+                                        fg_color=C["accent"], hover_color=C["accent_hover"],
                                         border_color=C["gray"], checkbox_width=20, checkbox_height=20)
         if remember:
             self.remember.select()
         self.remember.pack(side="left")
         ctk.CTkButton(foot, text="공유", width=78, height=36, corner_radius=18, font=f(13, True),
-                      fg_color=C["pink"], hover_color=C["pink_hover"], command=self.ok).pack(side="right")
+                      fg_color=C["accent"], hover_color=C["accent_hover"], command=self.ok).pack(side="right")
         ctk.CTkButton(foot, text="취소", width=60, height=36, corner_radius=18, font=f(12),
-                      fg_color="transparent", hover_color=C["pink_soft"], text_color=C["sub"],
+                      fg_color="transparent", hover_color=C["accent_soft"], text_color=C["sub"],
                       command=self.cancel).pack(side="right", padx=6)
 
-        self.select(current if current is not None else (maple_idx or 0))
+        self.build_list()
         self.protocol("WM_DELETE_WINDOW", self.cancel)
         self.bind("<Escape>", lambda e: self.cancel())
         self.after(50, self._place)
         icon = __import__("pathlib").Path(__file__).with_name("icon.ico")
         if icon.exists():
             self.after(300, lambda: self.iconbitmap(str(icon)))
-        threading.Thread(target=self._load_thumbs, daemon=True).start()
+
+    # ---- 목록 (기본 공유 = 창, 호환 공유 = 모니터)
+    def build_list(self):
+        C, f, sources = self.C, self.f, self.sources
+        for w in self.body.winfo_children():
+            w.destroy()
+        self.marks, self.thumb_jobs = [], []
+        if self.mode == "screen":
+            self._build_monitors()
+        else:
+            self._build_windows()
+        pick = self.picked[self.mode]
+        if pick is None:
+            mons = [i for i, s in enumerate(sources) if s["kind"] == "monitor"]
+            if self.mode == "screen":
+                pick = next((i for i in mons if sources[i]["index"] == self.maple_monitor), mons[0] if mons else None)
+            else:
+                pick = self.maple_idx if self.maple_idx is not None else \
+                    next((i for i, s in enumerate(sources) if s["kind"] == "window"), None)
+        self.select(pick)
+        threading.Thread(target=self._load_thumbs, args=(list(self.thumb_jobs),), daemon=True).start()
+
+    def _build_windows(self):
+        C, f, sources, body = self.C, self.f, self.sources, self.body
+        ctk.CTkLabel(body, text="공유할 창을 골라주세요", font=f(17, True),
+                     text_color=C["text"]).pack(anchor="w", padx=22, pady=(4, 10))
+        maple_idx = self.maple_idx
+        if maple_idx is not None:
+            s = sources[maple_idx]
+            card = ctk.CTkFrame(body, fg_color=C["card"], corner_radius=16, border_width=1,
+                                border_color=C["line"])
+            card.pack(fill="x", padx=22, pady=(0, 12))
+            thumb = ctk.CTkLabel(card, text="", width=220, height=124)
+            thumb.pack(side="left", padx=12, pady=12)
+            self.thumb_jobs.append((thumb, s, (220, 124), self.maple_frame))
+            mid = ctk.CTkFrame(card, fg_color="transparent")
+            mid.pack(side="left", fill="x", expand=True, padx=4)
+            line = ctk.CTkFrame(mid, fg_color="transparent")
+            line.pack(anchor="w")
+            self._icon_label(line, s, 22).pack(side="left", padx=(0, 6))
+            ctk.CTkLabel(line, text="MapleStory", font=f(15, True), text_color=C["text"]).pack(side="left")
+            ctk.CTkLabel(line, text=" 메이플 ", font=f(10, True), text_color="#FFFFFF", fg_color=C["accent"],
+                         corner_radius=8, height=20).pack(side="left", padx=8)
+            ctk.CTkLabel(mid, text=s.get("exe", ""), font=f(10), text_color=C["sub"]).pack(anchor="w", pady=(2, 0))
+            self._mark(card, maple_idx).pack(side="right", padx=16)
+            self._clickable(card, maple_idx)
+
+        ctk.CTkLabel(body, text="다른 창", font=f(12, True), text_color=C["text"]).pack(anchor="w", padx=22, pady=(2, 6))
+        lst = ctk.CTkScrollableFrame(body, fg_color=C["card"], corner_radius=16, border_width=1,
+                                     border_color=C["line"], width=430, height=210,
+                                     scrollbar_button_color=C["accent_soft"],
+                                     scrollbar_button_hover_color=C["accent"])
+        lst.pack(fill="x", padx=22)
+        for i, s in enumerate(sources):
+            if i == maple_idx or s["kind"] != "window":
+                continue
+            row = ctk.CTkFrame(lst, fg_color="transparent", corner_radius=12)
+            row.pack(fill="x", pady=2)
+            thumb = ctk.CTkLabel(row, text="", width=96, height=54)
+            thumb.pack(side="left", padx=(6, 10), pady=6)
+            self.thumb_jobs.append((thumb, s, (96, 54), None))
+            self._icon_label(row, s, 18).pack(side="left", padx=(0, 6))
+            title = s["title"] if len(s["title"]) <= 24 else s["title"][:23] + "…"
+            if s.get("minimized"):
+                title += " (최소화됨)"
+            names = ctk.CTkFrame(row, fg_color="transparent")
+            names.pack(side="left")
+            ctk.CTkLabel(names, text=title, font=f(12, True), text_color=C["text"], height=18).pack(anchor="w")
+            ctk.CTkLabel(names, text=s.get("exe", ""), font=f(10), text_color=C["sub"], height=14).pack(anchor="w")
+            self._mark(row, i).pack(side="right", padx=10)
+            self._clickable(row, i)
+
+    def _build_monitors(self):
+        C, f, sources, body = self.C, self.f, self.sources, self.body
+        ctk.CTkLabel(body, text="공유할 모니터를 골라주세요", font=f(17, True),
+                     text_color=C["text"]).pack(anchor="w", padx=22, pady=(4, 10))
+        mons = [(i, s) for i, s in enumerate(sources) if s["kind"] == "monitor"]
+        for i, s in mons:
+            card = ctk.CTkFrame(body, fg_color=C["card"], corner_radius=16, border_width=1,
+                                border_color=C["line"])
+            card.pack(fill="x", padx=22, pady=(0, 10))
+            thumb = ctk.CTkLabel(card, text="", width=220, height=124)
+            thumb.pack(side="left", padx=12, pady=12)
+            self.thumb_jobs.append((thumb, s, (220, 124), None))
+            mid = ctk.CTkFrame(card, fg_color="transparent")
+            mid.pack(side="left", fill="x", expand=True, padx=4)
+            line = ctk.CTkFrame(mid, fg_color="transparent")
+            line.pack(anchor="w")
+            ctk.CTkLabel(line, text=f"모니터 {s['index']}", font=f(15, True), text_color=C["text"]).pack(side="left")
+            if s["index"] == self.maple_monitor:
+                ctk.CTkLabel(line, text=" 메이플 있음 ", font=f(10, True), text_color="#FFFFFF",
+                             fg_color=C["accent"], corner_radius=8, height=20).pack(side="left", padx=8)
+            sub = s.get("size", "") + (" · 주 모니터" if s.get("primary") else "")
+            ctk.CTkLabel(mid, text=sub, font=f(10), text_color=C["sub"]).pack(anchor="w", pady=(2, 0))
+            self._mark(card, i).pack(side="right", padx=16)
+            self._clickable(card, i)
+        if len(mons) == 1:
+            ctk.CTkLabel(body, text="모니터가 하나만 연결돼 있어요.", font=f(11),
+                         text_color=C["sub"]).pack(anchor="w", padx=24)
 
     # ---- 꾸밈
     def _icon_label(self, parent, s, size):
@@ -239,7 +290,7 @@ class ShareDialog(ctk.CTkToplevel):
 
     def _mark(self, parent, idx):
         if not hasattr(self, "_dots"):
-            self._dots = (_circle("#EFE6E3", False), _circle(self.C["pink"], True))
+            self._dots = (_circle(self.C["line"], False), _circle(self.C["accent"], True))
         b = ctk.CTkLabel(parent, text="", image=self._dots[0], width=28, height=28)
         b.bind("<Button-1>", lambda e: self.select(idx))
         self.marks.append((idx, b))
@@ -255,12 +306,23 @@ class ShareDialog(ctk.CTkToplevel):
 
     def select(self, idx):
         self.selected = idx
+        self.picked[self.mode] = idx
         for i, b in self.marks:
             on = i == idx
             b.configure(image=self._dots[1] if on else self._dots[0])
 
     def on_mode(self, label):
-        self.mode_help.configure(text=MODE_HELP[MODES[label]])
+        self.mode = MODES[label]
+        self.mode_help.configure(text=MODE_HELP[self.mode])
+        self.build_list()
+        self.after(10, self._recenter)
+
+    def _recenter(self):
+        self.update_idletasks()
+        m = self.master
+        x = m.winfo_rootx() + (m.winfo_width() - self.winfo_width()) // 2
+        y = m.winfo_rooty() + max(0, (m.winfo_height() - self.winfo_height()) // 2)
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
 
     def _place(self):
         self.update_idletasks()
@@ -272,9 +334,9 @@ class ShareDialog(ctk.CTkToplevel):
         self.focus_force()
         self.grab_set()
 
-    def _load_thumbs(self):
+    def _load_thumbs(self, jobs):
         import mss
-        for label, s, (w, h), special in self.thumb_jobs:
+        for label, s, (w, h), special in jobs:
             img = None
             try:
                 if special is not None:
@@ -289,15 +351,19 @@ class ShareDialog(ctk.CTkToplevel):
             except Exception:
                 img = None
             pic = fit(img, w * 2, h * 2)
+            def show(l=label, p=pic, ww=w, hh=h):
+                if l.winfo_exists():                 # 방식을 바꿔 목록이 다시 그려졌으면 건너뜀
+                    l.configure(image=ctk.CTkImage(light_image=p, size=(ww, hh)))
             try:
-                self.after(0, lambda l=label, p=pic, ww=w, hh=h:
-                           l.configure(image=ctk.CTkImage(light_image=p, size=(ww, hh))))
+                self.after(0, show)
             except Exception:
                 return
 
     # ---- 결과
     def ok(self):
-        self.result = (self.sources[self.selected], MODES[self.mode_btn.get()], bool(self.remember.get()))
+        if self.selected is None:
+            return
+        self.result = (self.sources[self.selected], self.mode, bool(self.remember.get()))
         self.destroy()
 
     def cancel(self):

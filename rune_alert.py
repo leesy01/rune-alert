@@ -111,19 +111,16 @@ def save_config(cfg):
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-# ---------------------------------------------------------------- 고양이 소리
+# ---------------------------------------------------------------- 알림 소리
 
 SOUND_NAMES = {             # sounds 폴더의 파일 → 목록에 보일 이름
-    "voice": "사람 목소리",
-    "kitten": "아기 고양이 (냐앙~)",
-    "greek": "짧은 야옹",
-    "siamese": "샴 고양이",
-    "pleading": "조르는 고양이 (길게)",
+    "voice": "목소리 (룬이 생성되었습니다)",
+    "chime": "띠링 띠링",
 }
 
 
 def list_sounds():
-    """(보일 이름, 파일 경로) 목록. 기본 4개 먼저, 직접 넣은 wav 는 파일 이름 그대로."""
+    """(보일 이름, 파일 경로) 목록. 기본 소리 먼저, 직접 넣은 wav 는 파일 이름 그대로."""
     files = sorted(SOUNDS_DIR.glob("*.wav"))
     order = list(SOUND_NAMES)
     files.sort(key=lambda f: (order.index(f.stem) if f.stem in order else len(order), f.stem))
@@ -386,11 +383,9 @@ def minimap_fingerprint(mm_bgr):
 
 
 def map_changed(prev_fp, prev_shape, mm_bgr):
-    if prev_fp is None:
-        return True
-    if mm_bgr.shape[:2] != prev_shape:
-        return True
-    return float(np.abs(minimap_fingerprint(mm_bgr) - prev_fp).mean()) > 6
+    """미니맵 크기가 달라지면 새 맵. (미니맵이 반투명이라 뒤 배경이 비쳐서 그림 비교는 못 씀.
+    맵을 옮길 때 화면이 까매지는 것은 watch_loop 에서 따로 본다.)"""
+    return prev_shape is None or mm_bgr.shape[:2] != prev_shape
 
 
 EXP_FONT_PATH = APP_DIR / "exp_font.npz"   # 경험치바 숫자 글자 모양 (0~9 , . [ ] %)
@@ -411,7 +406,8 @@ def read_exp(full, band):
     cols = np.where(_yellow(edge).any(axis=0))[0]
     fill_end = int(cols.max()) if len(cols) else 0
     white = (strip.min(axis=2) > 200) & (strip.max(axis=2) - strip.min(axis=2) < 40)
-    white[:, :fill_end + 3] = False                 # 채움 끝 밝은 테두리 제외
+    full_col = white.sum(axis=0) >= white.shape[0] - 1   # 채움 끝 밝은 테두리 = 위아래 끝까지 이어진 세로줄 (글자는 아님)
+    white[:, full_col] = False
     occ = white.any(axis=0)
     text, i = "", 0
     while i < len(occ):
@@ -771,6 +767,7 @@ class Grabber:
         self.last_find = 0.0
         self.band = None
         self.last_band_find = 0.0
+        self.maple_hwnd, self.maple_look = None, 0.0     # 호환 공유(모니터)일 때 메이플 창
 
     def close(self):
         if self.stream:
@@ -809,7 +806,16 @@ class Grabber:
         r = app.target_rect()
         if r is None:
             return None, "선택한 모니터를 찾을 수 없어요.", ""
-        return np.array(self.sct.grab(r))[:, :, :3], None, f"모니터 {t['index']} 화면 캡처"
+        # 이 모니터에 메이플 창이 보이면 그 창 부분만 (비약 · 부스터 위치를 창 기준으로 찾기 때문)
+        if not (self.maple_hwnd and user32.IsWindow(self.maple_hwnd)) and time.time() - self.maple_look > 3:
+            self.maple_hwnd, self.maple_look = find_window_by_exe(DEFAULT_EXE), time.time()
+        g = client_rect(self.maple_hwnd) if self.maple_hwnd else None
+        if g is not None:
+            cx, cy = g["left"] + g["width"] // 2, g["top"] + g["height"] // 2
+            if r["left"] <= cx < r["left"] + r["width"] and r["top"] <= cy < r["top"] + r["height"]:
+                return np.array(self.sct.grab(g))[:, :, :3], None, \
+                    f"모니터 {t['index']} · 호환 공유 (메이플을 가리면 안 돼요)"
+        return np.array(self.sct.grab(r))[:, :, :3], None, f"모니터 {t['index']} · 호환 공유 (메이플이 안 보여요)"
 
     def minimap(self, full):
         """(미니맵 이미지, 오류 메시지)"""
@@ -900,20 +906,23 @@ class RegionSelector:
 
 # ---------------------------------------------------------------- 메인 앱 (화면)
 
-C = {
-    "bg": "#FFF6F1",        # 크림
-    "card": "#FFFFFF",
-    "line": "#F3E4DE",
-    "text": "#4A3B42",
-    "sub": "#A08F97",
-    "pink": "#FF8FAB",
-    "pink_hover": "#FF7096",
-    "pink_soft": "#FFE3EA",
-    "mint": "#6CC5A0",
-    "rune": "#B77CFF",      # 룬 보라
-    "rune_soft": "#F1E6FF",
-    "gray": "#C9BEC3",
-    "preview": "#2E2731",
+C = {                       # 어두운 테마 · 룬의 파란색을 강조색으로
+    "bg": "#0F1115",
+    "card": "#181B21",
+    "line": "#2A2E37",
+    "field": "#22262E",         # 칸 · 버튼 바탕
+    "text": "#E8EAF0",
+    "sub": "#8B93A3",
+    "accent": "#3D7EF0",        # 룬 파랑
+    "accent_hover": "#2F6BD6",
+    "accent_soft": "#1C2740",   # 연한 강조 바탕 (마우스 올림 등)
+    "accent_hover_soft": "#263559",
+    "accent_text": "#8DB4FF",   # 어두운 바탕 위 강조 글자
+    "mint": "#4CD39B",
+    "rune": "#A97CFF",          # 룬 떴을 때 보라
+    "rune_soft": "#231A36",
+    "gray": "#5A6170",
+    "preview": "#0B0D10",
 }
 FONT = "맑은 고딕"
 REPEAT_OPTIONS = {"한 번만": 0, "15초": 15, "30초": 30, "60초": 60}
@@ -932,32 +941,6 @@ EXP_COLORS = {"idle": C["gray"], "off": C["gray"], "search": "#F5B14C",
               "wait": "#F5B14C", "ok": C["mint"], "stopped": "#FF6B6B"}
 
 
-def draw_cat(canvas, size, bg, eyes_open=True):
-    """작은 고양이 얼굴 아이콘."""
-    canvas.delete("all")
-    s = size / 64
-    canvas.create_oval(2 * s, 2 * s, 62 * s, 62 * s, fill=bg, outline="")
-    face = "#FFFFFF"
-    canvas.create_polygon(16 * s, 26 * s, 18 * s, 10 * s, 28 * s, 20 * s, fill=face, outline="")
-    canvas.create_polygon(48 * s, 26 * s, 46 * s, 10 * s, 36 * s, 20 * s, fill=face, outline="")
-    canvas.create_polygon(19 * s, 22 * s, 20 * s, 14 * s, 25 * s, 19 * s, fill=C["pink_soft"], outline="")
-    canvas.create_polygon(45 * s, 22 * s, 44 * s, 14 * s, 39 * s, 19 * s, fill=C["pink_soft"], outline="")
-    canvas.create_oval(13 * s, 17 * s, 51 * s, 51 * s, fill=face, outline="")
-    eye = C["text"]
-    if eyes_open:
-        canvas.create_oval(22 * s, 29 * s, 27 * s, 35 * s, fill=eye, outline="")
-        canvas.create_oval(37 * s, 29 * s, 42 * s, 35 * s, fill=eye, outline="")
-    else:
-        canvas.create_line(21 * s, 33 * s, 28 * s, 33 * s, fill=eye, width=max(1, 2 * s))
-        canvas.create_line(36 * s, 33 * s, 43 * s, 33 * s, fill=eye, width=max(1, 2 * s))
-    canvas.create_polygon(30 * s, 38 * s, 34 * s, 38 * s, 32 * s, 40.5 * s, fill=C["pink"], outline="")
-    canvas.create_line(32 * s, 40.5 * s, 29 * s, 43 * s, fill=eye, width=max(1, 1.4 * s), smooth=True)
-    canvas.create_line(32 * s, 40.5 * s, 35 * s, 43 * s, fill=eye, width=max(1, 1.4 * s), smooth=True)
-    for y in (37, 41):
-        canvas.create_line(8 * s, y * s, 20 * s, (y + 1) * s, fill=C["gray"], width=max(1, s))
-        canvas.create_line(56 * s, y * s, 44 * s, (y + 1) * s, fill=C["gray"], width=max(1, s))
-
-
 class App:
     PREVIEW_W, PREVIEW_H = 330, 90
 
@@ -971,12 +954,10 @@ class App:
         self.stats = HuntStats()
         self.exp_idle_now = None
 
-        ctk.set_appearance_mode("light")
+        ctk.set_appearance_mode("dark")
         self.root = ctk.CTk(fg_color=C["bg"])
         self.root.title("룬 알리미")
         self.root.resizable(False, False)
-        scale = ctk.ScalingTracker.get_window_scaling(self.root)
-        self.cat_px = int(52 * scale)
 
         f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
 
@@ -989,8 +970,12 @@ class App:
         self.left.grid(row=0, column=0, sticky="n")
         self.right = ctk.CTkFrame(body, fg_color="transparent", width=380)
         self.right.grid(row=0, column=1, sticky="n")
-        self.cat = tk.Canvas(head, width=self.cat_px, height=self.cat_px, bg=C["bg"], highlightthickness=0)
-        self.cat.pack(side="left")
+        try:
+            logo = Image.open(ASSETS / "icon_rune.png").convert("RGBA")
+            ctk.CTkLabel(head, text="", image=ctk.CTkImage(light_image=logo.resize((128, 128), Image.NEAREST), dark_image=logo.resize((128, 128), Image.NEAREST), size=(44, 44))
+                         ).pack(side="left")
+        except Exception:
+            pass
         titles = ctk.CTkFrame(head, fg_color="transparent")
         titles.pack(side="left", padx=12)
         ctk.CTkLabel(titles, text="룬 알리미", font=f(22, True), text_color=C["text"]).pack(anchor="w")
@@ -1005,12 +990,12 @@ class App:
         self.vol_icon.pack(side="left", padx=(12, 2), pady=8)
         ctk.CTkLabel(vol, text="소리", font=f(12, True), text_color=C["text"]).pack(side="left", padx=(0, 8))
         self.vol_slider = ctk.CTkSlider(vol, from_=0, to=100, number_of_steps=20, width=170,
-                                        progress_color=C["pink"], button_color=C["pink"],
-                                        button_hover_color=C["pink_hover"], fg_color="#F1E4E0",
+                                        progress_color=C["accent"], button_color=C["accent"],
+                                        button_hover_color=C["accent_hover"], fg_color=C["field"],
                                         command=self.on_volume)
         self.vol_slider.set(VOLUME["value"])
         self.vol_slider.pack(side="left")
-        self.vol_label = ctk.CTkLabel(vol, text="", font=f(12, True), text_color=C["pink_hover"], width=44)
+        self.vol_label = ctk.CTkLabel(vol, text="", font=f(12, True), text_color=C["accent_text"], width=44)
         self.vol_label.pack(side="left", padx=(6, 12))
         self.vol_slider.bind("<ButtonRelease-1>", lambda e: alert_potion())   # 놓으면 미리 듣기
         self.on_volume(VOLUME["value"], save=False)
@@ -1020,10 +1005,10 @@ class App:
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.pack(fill="x", padx=14, pady=(12, 4))
         ctk.CTkLabel(row, text="감시할 화면", font=f(12, True), text_color=C["text"]).pack(side="left")
-        self.mode_chip = ctk.CTkLabel(row, text="", font=f(10, True), text_color=C["pink_hover"],
-                                      fg_color=C["pink_soft"], corner_radius=8, height=20)
+        self.mode_chip = ctk.CTkLabel(row, text="", font=f(10, True), text_color=C["accent_text"],
+                                      fg_color=C["accent_soft"], corner_radius=8, height=20)
         self.mode_chip.pack(side="right")
-        srow = ctk.CTkFrame(card, fg_color="#FBF3F0", corner_radius=12)
+        srow = ctk.CTkFrame(card, fg_color=C["field"], corner_radius=12)
         srow.pack(fill="x", padx=14, pady=(4, 14))
         self.source_thumb = ctk.CTkLabel(srow, text="", width=80, height=45)
         self.source_thumb.pack(side="left", padx=8, pady=8)
@@ -1034,7 +1019,7 @@ class App:
         self.source_sub = ctk.CTkLabel(names, text="", font=f(10), text_color=C["sub"], anchor="w")
         self.source_sub.pack(anchor="w")
         ctk.CTkButton(srow, text="변경", width=56, height=30, corner_radius=15, font=f(12, True),
-                      fg_color=C["pink"], hover_color=C["pink_hover"],
+                      fg_color=C["accent"], hover_color=C["accent_hover"],
                       command=self.open_share).pack(side="right", padx=10)
 
         # --- 상태 + 미니맵 미리보기
@@ -1053,7 +1038,7 @@ class App:
         self.preview_box.pack(padx=14, pady=(6, 8))
         self.preview_box.pack_propagate(False)
         self.preview = ctk.CTkLabel(self.preview_box, text="감시를 시작하면 미니맵이 여기 보여요",
-                                    font=f(11), text_color="#8E8290")
+                                    font=f(11), text_color=C["sub"])
         self.preview.pack(expand=True)
         erow = ctk.CTkFrame(self.status_card, fg_color="transparent")
         erow.pack(fill="x", padx=14, pady=(0, 12))
@@ -1072,14 +1057,14 @@ class App:
         self.level_label = ctk.CTkLabel(hrow, text="", font=f(11), text_color=C["sub"])
         self.level_label.pack(side="left", padx=8)
         ctk.CTkButton(hrow, text="초기화", width=56, height=22, corner_radius=11, font=f(10),
-                      fg_color=C["pink_soft"], hover_color="#FFD3DE", text_color=C["pink_hover"],
+                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
                       command=self.reset_stats).pack(side="right")
         grid = ctk.CTkFrame(card, fg_color="transparent")
         grid.pack(fill="x", padx=14, pady=(2, 10))
         grid.grid_columnconfigure((0, 1), weight=1, uniform="c")
         self.stat_values = {}
         for i, (key, name) in enumerate([("gain", "얻은 경험치"), ("time", "사냥 시간")]):
-            cell = ctk.CTkFrame(grid, fg_color="#FBF3F0", corner_radius=10)
+            cell = ctk.CTkFrame(grid, fg_color=C["field"], corner_radius=10)
             cell.grid(row=0, column=i, sticky="ew", padx=3, pady=3)
             ctk.CTkLabel(cell, text=name, font=f(10), text_color=C["sub"]).pack(anchor="w", padx=10, pady=(5, 0))
             val = ctk.CTkLabel(cell, text="-", font=f(13, True), text_color=C["text"], height=18)
@@ -1090,8 +1075,8 @@ class App:
 
         # --- 시작 버튼
         self.toggle_btn = ctk.CTkButton(self.left, text="감시 시작", height=48, corner_radius=24,
-                                        font=f(16, True), fg_color=C["pink"],
-                                        hover_color=C["pink_hover"], command=self.toggle)
+                                        font=f(16, True), fg_color=C["accent"],
+                                        hover_color=C["accent_hover"], command=self.toggle)
         self.toggle_btn.pack(fill="x", padx=8, pady=(6, 6))
 
         self.sound_items = list_sounds()
@@ -1099,7 +1084,7 @@ class App:
         # --- 아래쪽 작은 메뉴
         foot = ctk.CTkFrame(self.right, fg_color="transparent")
         foot.pack(fill="x", padx=8, pady=(2, 0))
-        small = dict(height=22, fg_color="transparent", hover_color=C["pink_soft"],
+        small = dict(height=22, fg_color="transparent", hover_color=C["accent_soft"],
                      text_color=C["sub"], font=f(11), corner_radius=8)
         ctk.CTkButton(foot, text="미니맵 직접 지정", width=110, command=self.pick_manual,
                       **small).pack(side="left")
@@ -1174,8 +1159,6 @@ class App:
             self.state_label.configure(text=title, text_color=color if state == "rune" else C["text"])
             self.status_card.configure(fg_color=card_bg,
                                        border_color=color if state == "rune" else C["line"])
-            draw_cat(self.cat, self.cat_px, C["rune"] if state == "rune" else C["pink"],
-                     eyes_open=state in ("watch", "rune", "off", "search"))
         if detail is not None:
             self.detail.configure(text=detail)
 
@@ -1202,8 +1185,6 @@ class App:
             parts.append(f"지금 {snap['pct']:.3f}%")
         if snap["levels"]:
             parts.append(f"레벨업 {snap['levels']}번!")
-        if not self.cfg["exp_enabled"]:
-            parts = ["사냥 확인을 켜면 기록돼요"]
         self.level_label.configure(text=" · ".join(parts))
 
     # ---- 버프 알림 줄
@@ -1215,7 +1196,7 @@ class App:
             row.grid_columnconfigure(col, minsize=w)
         w = {}
 
-        sw = ctk.CTkSwitch(row, text="", width=46, progress_color=C["pink"], button_color="#FFFFFF",
+        sw = ctk.CTkSwitch(row, text="", width=46, progress_color=C["accent"], button_color="#FFFFFF",
                            button_hover_color="#FFFFFF", command=on_toggle)
         sw.grid(row=0, column=0, rowspan=2, sticky="w", padx=(4, 0))
         w["sw_text"] = ctk.CTkLabel(row, text="", font=f(12, True), text_color=C["text"])
@@ -1230,16 +1211,16 @@ class App:
         if badge:          # 룬 · 사냥 · 부스터: 아이콘 하나 + 이름. badge = 그림 파일 이름 또는 (글자, 색)
             if isinstance(badge, str):
                 pil = Image.open(ASSETS / badge).convert("RGBA")
-                ctk.CTkLabel(icons, text="", width=36, height=36, fg_color="#FBF3F0", corner_radius=8,
+                ctk.CTkLabel(icons, text="", width=36, height=36, fg_color=C["field"], corner_radius=8,
                              image=ctk.CTkImage(light_image=pil, size=(30, 30))).pack(side="left", padx=(0, 4))
             else:
-                ctk.CTkLabel(icons, text=badge[0], width=36, height=36, fg_color="#FBF3F0", corner_radius=8,
+                ctk.CTkLabel(icons, text=badge[0], width=36, height=36, fg_color=C["field"], corner_radius=8,
                              font=f(15 if len(badge[0]) == 1 else 10, True), text_color=badge[1]).pack(side="left", padx=(0, 4))
             w["name"] = ctk.CTkLabel(icons, text=label, font=f(12, True), text_color=C["text"])
             w["name"].pack(side="left", padx=4)
         else:
             for _ in range(4):
-                lb = ctk.CTkLabel(icons, text="", width=36, height=36, fg_color="#FBF3F0", corner_radius=8)
+                lb = ctk.CTkLabel(icons, text="", width=36, height=36, fg_color=C["field"], corner_radius=8)
                 w["icons"].append(lb)
             w["name"] = ctk.CTkLabel(icons, text=label, font=f(10), text_color=C["sub"])
 
@@ -1250,7 +1231,7 @@ class App:
         def value(col, cmd=None):
             if cmd:
                 b = ctk.CTkButton(row, text="", font=f(13, True), text_color=C["text"], fg_color="transparent",
-                                  hover_color=C["pink_soft"], height=22, width=10, anchor="w", command=cmd)
+                                  hover_color=C["accent_soft"], height=22, width=10, anchor="w", command=cmd)
                 b.grid(row=1, column=col, sticky="nw", padx=(0, 0))
                 return b
             lb = ctk.CTkLabel(row, text="", font=f(13, True), text_color=C["text"], height=22, anchor="w")
@@ -1266,7 +1247,7 @@ class App:
         w["status"] = ctk.CTkLabel(row, text="", font=f(12, True), text_color=C["mint"], anchor="w")
         w["status"].grid(row=0, column=5, rowspan=2, sticky="w")
         ctk.CTkButton(row, text="›", width=28, height=28, corner_radius=14, font=f(16, True),
-                      fg_color="transparent", hover_color=C["pink_soft"], text_color=C["sub"],
+                      fg_color="transparent", hover_color=C["accent_soft"], text_color=C["sub"],
                       command=on_edit).grid(row=0, column=6, rowspan=2)
         return w
 
@@ -1301,11 +1282,15 @@ class App:
             self.main_rows["rune"]["status"].configure(text=rs[0], text_color=rs[1])
         es = {"off": ("● 꺼짐", C["gray"]), "search": ("● 찾는 중", "#F5B14C"), "wait": ("● 확인 중", "#F5B14C"),
               "ok": ("● 사냥 중", C["mint"]), "stopped": ("● 멈췄어요!", "#E2525C")}.get(exp_state)
+        if not self.cfg["exp_enabled"]:
+            es = ("● 알림 꺼짐", C["gray"])
         if es:
             self.main_rows["exp"]["status"].configure(text=es[0], text_color=es[1])
         idle = self.exp_idle_now
         lim = self.cfg["exp_idle_seconds"]
-        if exp_state == "ok" and idle is not None:
+        if not self.cfg["exp_enabled"]:
+            self.main_rows["exp"]["until"].configure(text="--")
+        elif exp_state == "ok" and idle is not None:
             self.main_rows["exp"]["until"].configure(text=fmt_secs(max(0, lim - idle)))
         elif exp_state == "stopped":
             self.main_rows["exp"]["until"].configure(text="지금!")
@@ -1318,9 +1303,9 @@ class App:
         dlg.resizable(False, False)
         dlg.transient(self.root)
         f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
-        seg = dict(font=f(12), height=30, corner_radius=15, selected_color=C["pink"],
-                   selected_hover_color=C["pink_hover"], unselected_color="#FBF3F0",
-                   unselected_hover_color=C["pink_soft"], fg_color="#FBF3F0", text_color=C["text"])
+        seg = dict(font=f(12), height=30, corner_radius=15, selected_color=C["accent"],
+                   selected_hover_color=C["accent_hover"], unselected_color=C["field"],
+                   unselected_hover_color=C["accent_soft"], fg_color=C["field"], text_color=C["text"])
         ctk.CTkLabel(dlg, text=title, font=f(15, True), text_color=C["text"]).pack(anchor="w", padx=20, pady=(18, 10))
         return dlg, f, seg
 
@@ -1328,10 +1313,10 @@ class App:
         bar = ctk.CTkFrame(dlg, fg_color="transparent")
         bar.pack(fill="x", padx=20, pady=(0, 16))
         ctk.CTkButton(bar, text="▶ 소리 듣기", width=90, height=32, corner_radius=16, font=f(12),
-                      fg_color=C["pink_soft"], hover_color="#FFD3DE", text_color=C["pink_hover"],
+                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
                       command=listen).pack(side="left")
         ctk.CTkButton(bar, text="닫기", width=70, height=32, corner_radius=16, font=f(12, True),
-                      fg_color=C["pink"], hover_color=C["pink_hover"], command=dlg.destroy).pack(side="right")
+                      fg_color=C["accent"], hover_color=C["accent_hover"], command=dlg.destroy).pack(side="right")
         dlg.after(50, lambda: (dlg.lift(), dlg.focus_force(), dlg.grab_set()))
 
     def edit_rune(self):
@@ -1340,9 +1325,9 @@ class App:
         names = [n for n, _ in self.sound_items] or ["(sounds 폴더에 wav 없음)"]
         menu = ctk.CTkOptionMenu(
             dlg, values=names, width=220, height=30, corner_radius=10, font=f(12),
-            dropdown_font=f(12), fg_color="#FBF3F0", button_color=C["pink"],
-            button_hover_color=C["pink_hover"], text_color=C["text"],
-            dropdown_fg_color=C["card"], dropdown_hover_color=C["pink_soft"],
+            dropdown_font=f(12), fg_color=C["field"], button_color=C["accent"],
+            button_hover_color=C["accent_hover"], text_color=C["text"],
+            dropdown_fg_color=C["card"], dropdown_hover_color=C["accent_soft"],
             dropdown_text_color=C["text"], dynamic_resizing=False, command=self.on_sound_selected)
         menu.set(next((n for n, pth in self.sound_items if pth.stem == self.cfg.get("sound")), names[0]))
         menu.pack(anchor="w", padx=20, pady=(4, 12))
@@ -1455,9 +1440,9 @@ class App:
         dlg.resizable(False, False)
         dlg.transient(self.root)
         f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
-        seg = dict(font=f(12), height=30, corner_radius=15, selected_color=C["pink"],
-                   selected_hover_color=C["pink_hover"], unselected_color="#FBF3F0",
-                   unselected_hover_color=C["pink_soft"], fg_color="#FBF3F0", text_color=C["text"])
+        seg = dict(font=f(12), height=30, corner_radius=15, selected_color=C["accent"],
+                   selected_hover_color=C["accent_hover"], unselected_color=C["field"],
+                   unselected_hover_color=C["accent_soft"], fg_color=C["field"], text_color=C["text"])
         ctk.CTkLabel(dlg, text=f"{label} 알림 설정", font=f(15, True),
                      text_color=C["text"]).pack(anchor="w", padx=20, pady=(18, 10))
         before_opts = {"5초 전": 5, "10초 전": 10, "20초 전": 20, "30초 전": 30, "1분 전": 60}
@@ -1482,10 +1467,10 @@ class App:
         bar = ctk.CTkFrame(dlg, fg_color="transparent")
         bar.pack(fill="x", padx=20, pady=(0, 16))
         ctk.CTkButton(bar, text="▶ 소리 듣기", width=90, height=32, corner_radius=16, font=f(12),
-                      fg_color=C["pink_soft"], hover_color="#FFD3DE", text_color=C["pink_hover"],
+                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
                       command=lambda: alert_potion(kind)).pack(side="left")
         ctk.CTkButton(bar, text="닫기", width=70, height=32, corner_radius=16, font=f(12, True),
-                      fg_color=C["pink"], hover_color=C["pink_hover"], command=dlg.destroy).pack(side="right")
+                      fg_color=C["accent"], hover_color=C["accent_hover"], command=dlg.destroy).pack(side="right")
         dlg.after(50, lambda: (dlg.lift(), dlg.focus_force(), dlg.grab_set()))
 
     def set_exp(self, state, text):
@@ -1512,8 +1497,23 @@ class App:
                             "path": w.get("path"), "minimized": w["minimized"]})
         with mss.MSS() as sct:
             for i, m in enumerate(sct.monitors[1:], start=1):
-                sources.append({"kind": "monitor", "index": i, "size": f"{m['width']}x{m['height']}"})
+                sources.append({"kind": "monitor", "index": i, "size": f"{m['width']}x{m['height']}",
+                                "primary": m["left"] == 0 and m["top"] == 0})
         return sources
+
+    @staticmethod
+    def maple_monitor():
+        """메이플 창(가운데)이 있는 모니터 번호. 없으면 None."""
+        hwnd = find_window_by_exe(DEFAULT_EXE)
+        r = client_rect(hwnd) if hwnd else None
+        if r is None:
+            return None
+        cx, cy = r["left"] + r["width"] // 2, r["top"] + r["height"] // 2
+        with mss.MSS() as sct:
+            for i, m in enumerate(sct.monitors[1:], start=1):
+                if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
+                    return i
+        return None
 
     @staticmethod
     def is_maple(s):
@@ -1588,7 +1588,7 @@ class App:
             (s["kind"] == "monitor" and s["index"] == self.target.get("index")))), None)
         dlg = ShareDialog(self.root, C, FONT, sources, cur, self.cfg.get("capture_mode", "wgc"),
                           bool(self.cfg.get("remember_source")), maple_frame=self.maple_snapshot,
-                          is_maple=self.is_maple)
+                          is_maple=self.is_maple, maple_monitor=self.maple_monitor())
         self.root.wait_window(dlg)
         if not dlg.result:
             return
@@ -1658,7 +1658,7 @@ class App:
     def toggle(self):
         if self.running:
             self.running = False
-            self.toggle_btn.configure(text="감시 시작", fg_color=C["pink"], hover_color=C["pink_hover"])
+            self.toggle_btn.configure(text="감시 시작", fg_color=C["accent"], hover_color=C["accent_hover"])
             self.set_state("idle", "멈췄어요. 다시 누르면 이어서 지켜볼게요.")
             self.set_exp("idle", "멈춤")
             self.reset_potion_rows()
@@ -1669,9 +1669,8 @@ class App:
     def start(self):
         self.sync_cfg()
         self.running = True
-        self.set_exp("wait" if self.cfg["exp_enabled"] else "off",
-                     "경험치바를 찾는 중…" if self.cfg["exp_enabled"] else "꺼져 있어요")
-        self.toggle_btn.configure(text="감시 멈추기", fg_color="#B9AEB3", hover_color="#A69AA0")
+        self.set_exp("wait", "경험치바를 찾는 중…")
+        self.toggle_btn.configure(text="감시 멈추기", fg_color="#3A3F4A", hover_color="#474D5A")
         self.set_state("search", "미니맵을 찾고 있어요…")
         threading.Thread(target=self.watch_loop, daemon=True).start()
 
@@ -1721,8 +1720,7 @@ class App:
                 except Exception as e:
                     full, msg, how = None, f"캡처 오류: {e}", ""
 
-                mm, mmsg = (grabber.minimap(full) if (cfg["rune_enabled"] or cfg["exp_enabled"])
-                            else (None, None))
+                mm, mmsg = grabber.minimap(full)       # 룬 + 맵 이동 감지(사냥 기록)에 항상 필요
 
                 # --- 맵 이동 감지: 화면이 까매지거나 미니맵이 달라지면 새 맵
                 new_map = full is not None and full.mean() < 3
@@ -1762,11 +1760,8 @@ class App:
                         rune = ("rune", f"{where}\n얼른 룬을 풀러 가요!") if rune_on else ("watch", where)
                         preview = (mm, blobs)
 
-                # --- 사냥(경험치)
-                if not cfg["exp_enabled"]:
-                    exp_ref = None
-                    exp = ("off", "꺼져 있어요")
-                else:
+                # --- 사냥(경험치): 기록은 항상, '사냥 확인' 스위치는 멈춤 알림 소리만 켜고 끈다
+                if True:
                     band, emsg = grabber.exp_band(full)
                     if band is None:
                         exp = ("search", emsg or msg or "경험치바를 찾는 중…")
@@ -1788,7 +1783,7 @@ class App:
                         if not hunting_map:
                             exp = ("wait", "사냥터 확인 중… (마을에선 안 울려요)")
                         elif idle >= limit:
-                            if exp_alerted_at == 0.0 or now - exp_alerted_at >= limit:
+                            if cfg["exp_enabled"] and (exp_alerted_at == 0.0 or now - exp_alerted_at >= limit):
                                 exp_alerted_at = now
                                 alert_exp()
                             exp = ("stopped", f"{fmt_secs(idle)}째 경험치가 그대로예요!")
@@ -1804,7 +1799,7 @@ class App:
                 if now - last_save > 30:
                     self.stats.save()
                     last_save = now
-                if cfg["exp_enabled"] and band is not None:
+                if band is not None:
                     if now - last_read > 10:
                         reading = read_exp(full, grabber.band)
                         if reading:
@@ -1881,7 +1876,7 @@ class App:
         try:
             img = Image.open(APP_DIR / "icon.ico")
         except Exception:
-            img = Image.new("RGB", (64, 64), C["pink"])
+            img = Image.new("RGB", (64, 64), C["accent"])
         menu = pystray.Menu(
             pystray.MenuItem("열기", lambda: self.root.after(0, self.show_window), default=True),
             pystray.MenuItem("끝내기", lambda: self.root.after(0, self.on_close)))

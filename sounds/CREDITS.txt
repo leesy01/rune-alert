@@ -1,11 +1,6 @@
-알림 소리 출처 (모두 Wikimedia Commons, 출처 표시 의무 없음)
+알림 소리
 
-kitten.wav   - "Maullido de gata hembra joven.ogg" — George Miquilena, CC0
-siamese.wav  - "Meow of a Siamese cat - freemaster2.wav" — freemaster2, CC0
-pleading.wav - "Meow of a pleading cat.oga" — Heismark, Public domain
-greek.wav    - "2015-11-24.νιαούρισμα.Νιάου.noise reduced.flac" — Tsester, CC0
+voice.wav  - Windows 내장 한국어 음성(Microsoft Heami)으로 만든 "룬이 생성되었습니다"
+chime.wav  - 비약·부스터 알림 "띠링 띠링"
 
-※ 앞뒤 무음을 자르고 음량을 맞춰 wav 로 변환했습니다.
-※ 이 폴더에 다른 .wav 파일을 넣으면 앱의 '알림 소리' 목록에 자동으로 나타납니다.
-
-voice.wav    - Windows 내장 한국어 음성(Microsoft Heami)으로 만든 "룬이 생성되었습니다"
+※ 이 폴더에 다른 .wav 파일을 넣으면 룬 알림 설정의 '알림 소리' 목록에 자동으로 나타납니다.
