@@ -30,6 +30,11 @@ import numpy as np
 from PIL import Image, ImageTk
 
 try:
+    import pystray                    # 창을 닫아도 작업 표시줄 오른쪽 아래(트레이)에서 계속 감시
+except Exception:
+    pystray = None
+
+try:
     from windows_capture import WindowsCapture   # 가려진 창도 그 창 화면만 받아오는 Windows 그래픽 캡처
 except Exception:
     WindowsCapture = None
@@ -1127,7 +1132,10 @@ class App:
         ctk.CTkFrame(bcard, fg_color="transparent", height=6).pack()
         self.reset_potion_rows()
 
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+        self.tray = None
+        self.tray_hint_shown = False
+        self.start_tray()
         icon = APP_DIR / "icon.ico"
         if icon.exists():   # customtkinter 가 기본 아이콘을 늦게 덮어써서 조금 뒤에 설정
             self.root.after(300, lambda: self.root.iconbitmap(str(icon)))
@@ -1866,7 +1874,48 @@ class App:
             return False, None
         return True, max(0, round(boost["secs"] - (now - boost["at"])))
 
+    # ---- 트레이: 창을 닫아도 계속 감시하고 소리를 낸다
+    def start_tray(self):
+        if pystray is None:
+            return
+        try:
+            img = Image.open(APP_DIR / "icon.ico")
+        except Exception:
+            img = Image.new("RGB", (64, 64), C["pink"])
+        menu = pystray.Menu(
+            pystray.MenuItem("열기", lambda: self.root.after(0, self.show_window), default=True),
+            pystray.MenuItem("끝내기", lambda: self.root.after(0, self.on_close)))
+        self.tray = pystray.Icon("RuneAlert", img, "룬 알리미", menu)
+        self.tray.run_detached()
+
+    def hide_to_tray(self):
+        if self.tray is None:              # 트레이를 못 쓰면 그냥 끈다
+            self.on_close()
+            return
+        self.sync_cfg()
+        self.stats.save()
+        self.root.withdraw()
+        if not self.tray_hint_shown:
+            self.tray_hint_shown = True
+            msg = ("창을 닫아도 계속 지켜보고 소리로 알려줄게요." if self.running
+                   else "감시는 꺼져 있어요. 아이콘을 눌러 다시 열 수 있어요.")
+            try:
+                self.tray.notify(msg + " 끄려면 아이콘을 오른쪽 클릭 → 끝내기", "룬 알리미")
+            except Exception:
+                pass
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
     def on_close(self):
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+            self.tray = None
         self.running = False
         self.stats.save()
         self.sync_cfg()
@@ -1876,5 +1925,47 @@ class App:
         self.root.mainloop()
 
 
+SHOW_EVENT = "Local\\RuneAlert.Show"
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.CreateMutexW.restype = k32.CreateEventW.restype = k32.OpenEventW.restype = wt.HANDLE
+k32.CreateMutexW.argtypes = (ctypes.c_void_p, wt.BOOL, wt.LPCWSTR)
+k32.CreateEventW.argtypes = (ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR)
+k32.OpenEventW.argtypes = (wt.DWORD, wt.BOOL, wt.LPCWSTR)
+k32.SetEvent.argtypes = k32.CloseHandle.argtypes = (wt.HANDLE,)
+k32.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
+k32.WaitForSingleObject.restype = wt.DWORD
+_instance_mutex = None
+
+
+def already_running():
+    """이미 켜진 알리미가 있으면 그 창을 띄우라고 알리고 True."""
+    global _instance_mutex
+    _instance_mutex = k32.CreateMutexW(None, False, "Local\\RuneAlert.Instance")
+    if ctypes.get_last_error() != 183:          # ERROR_ALREADY_EXISTS
+        return False
+    ev = k32.OpenEventW(0x0002, False, SHOW_EVENT)   # EVENT_MODIFY_STATE
+    if ev:
+        k32.SetEvent(ev)
+        k32.CloseHandle(ev)
+    return True
+
+
+def listen_show(app):
+    """두 번째로 실행하면 숨어 있던 창을 다시 보여준다."""
+    ev = k32.CreateEventW(None, False, False, SHOW_EVENT)
+
+    def run():
+        while True:
+            if k32.WaitForSingleObject(ev, 0xFFFFFFFF) == 0:
+                try:
+                    app.root.after(0, app.show_window)
+                except Exception:
+                    return
+    threading.Thread(target=run, daemon=True).start()
+
+
 if __name__ == "__main__":
-    App().run()
+    if not already_running():
+        app = App()
+        listen_show(app)
+        app.run()

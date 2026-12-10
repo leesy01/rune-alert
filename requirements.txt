@@ -5,3 +5,4 @@ pillow
 customtkinter
 windows-capture
 soundfile
+pystray
