@@ -408,31 +408,57 @@ def read_exp(full, band):
         return None
     y0, y1 = band
     strip = full[y0:y1].astype(int)
-    edge = np.concatenate([strip[:1], strip[-1:]])
-    cols = np.where(_yellow(edge).any(axis=0))[0]
-    fill_end = int(cols.max()) if len(cols) else 0
+    k = (y1 - y0) / 9                                    # 원래 글자 줄 높이 9px (큰 화면은 늘려 그려서 더 높다)
+    if k > 1.15:
+        return _read_exp_scaled(strip, k)
     white = (strip.min(axis=2) > 200) & (strip.max(axis=2) - strip.min(axis=2) < 40)
     full_col = white.sum(axis=0) >= white.shape[0] - 1   # 채움 끝 밝은 테두리 = 위아래 끝까지 이어진 세로줄 (글자는 아님)
     white[:, full_col] = False
-    occ = white.any(axis=0)
-    text, i = "", 0
-    while i < len(occ):
-        if occ[i]:
-            j = i
-            while j < len(occ) and occ[j]:
-                j += 1
-            glyph = white[:, i:j]
-            best = min(((int(np.sum(v != glyph)), ch) for ch, v in EXP_FONT.items() if v.shape == glyph.shape),
-                       default=(999, "?"))
-            text += best[1] if best[0] <= 3 else "?"
-            i = j
-        else:
-            i += 1
+    text = ""
+    for i, j in _col_spans(white):
+        glyph = white[:, i:j]
+        best = min(((int(np.sum(v != glyph)), ch) for ch, v in EXP_FONT.items() if v.shape == glyph.shape),
+                   default=(999, "?"))
+        text += best[1] if best[0] <= 3 else "?"
+    return _parse_exp(text)
+
+
+def _parse_exp(text):
     m = re.fullmatch(r"([\d,]+)\[(\d+\.\d+)%\]", text)
     if not m:
         return None
     exp, pct = int(m.group(1).replace(",", "")), float(m.group(2))
     return (exp, pct) if 0 <= pct < 100 else None
+
+
+def _read_exp_scaled(strip, k):
+    """늘려 그린 큰 화면의 경험치 글자. 흐려진 글자를 원래 크기 글꼴로 줄여 비교한다.
+    채움 끝 밝은 세로줄은 경험치바 맨 위/아래 줄까지 닿는다(글자는 안 닿음). 그 줄이 '[' 나 숫자에 겹칠 수 있어서
+    ① 세로줄을 통째로 지우기 ② 맨 위/아래 끝만 지우기 를 차례로 해 보고 형식에 맞게 읽힌 것을 쓴다."""
+    base = (strip.min(axis=2) > 120) & (strip.max(axis=2) - strip.min(axis=2) < 60)   # 흐려져 덜 밝다
+    edge_col = base[0] | base[-1]
+    for how in ("col", "ends"):
+        white = base.copy()
+        if how == "col":
+            white[:, edge_col] = False
+        else:
+            white[0], white[-1] = False, False
+        text = ""
+        for i, j in _col_spans(white):
+            if j - i <= 1 and "[" not in text:           # '[' 앞의 1px 조각 = 채움 끝 줄 부스러기 ('.'은 괄호 안에만)
+                continue
+            glyph = white[:, i:j].astype(np.float32)
+            best = (1.0, "?")
+            for ch, v in EXP_FONT.items():
+                if abs(glyph.shape[1] - v.shape[1] * k) > max(1.6, 0.35 * v.shape[1] * k):
+                    continue
+                r = cv2.resize(glyph, (v.shape[1], 9), interpolation=cv2.INTER_AREA) > 0.35
+                best = min(best, (float(np.mean(r != v)), ch))
+            text += best[1] if best[0] <= 0.2 else "?"
+        got = _parse_exp(text)
+        if got:
+            return got
+    return None
 
 
 STATS_PATH = DATA_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
@@ -454,6 +480,9 @@ class HuntStats:
         self.history = {}
         self.meso_last = None       # 마지막으로 읽은 보유 메소 / 조각 수 (날이 바뀌어도 이어서 쓴다)
         self.frag_last = None
+        self.meso_drop, self.meso_drop_val = 0, None   # 줄어든 메소를 몇 번 연달아 읽었는지
+        self.frag_drop, self.frag_drop_val = 0, None
+        self.bad_ratio = 0              # 경험치·% 비율이 연달아 안 맞은 횟수
         try:
             self.history = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
         except Exception:
@@ -527,13 +556,26 @@ class HuntStats:
         return False
 
     def update_meso(self, n):
-        """보유 메소를 읽을 때마다: 늘어난 만큼 더한다 (쓴 메소는 빼지 않음)."""
+        """보유 메소를 읽을 때마다: 늘어난 만큼 더한다 (쓴 메소는 빼지 않음).
+        줄어든 값은 4번 연달아 읽혀야 믿는다 — 잘못 읽어 잠깐 줄었다 돌아오면 그만큼 번 걸로 세지 않게."""
+        if self.meso_last is not None and n < self.meso_last:
+            self.meso_drop = (self.meso_drop + 1) if self.meso_drop_val == n else 1
+            self.meso_drop_val = n
+            if self.meso_drop < 4:
+                return
+        self.meso_drop, self.meso_drop_val = 0, None
         if self.meso_last is not None and 0 < n - self.meso_last <= 10 ** 10:
             self.meso += n - self.meso_last
         self.meso_last = n
 
     def update_frag(self, n):
-        """조각 개수를 읽을 때마다: 늘어난 만큼 더한다 (쓴 조각은 빼지 않음)."""
+        """조각 개수를 읽을 때마다: 늘어난 만큼 더한다 (쓴 조각은 빼지 않음). 줄어든 값은 메소처럼 4번 연달아 읽혀야 믿는다."""
+        if self.frag_last is not None and n < self.frag_last:
+            self.frag_drop = (self.frag_drop + 1) if self.frag_drop_val == n else 1
+            self.frag_drop_val = n
+            if self.frag_drop < 4:
+                return
+        self.frag_drop, self.frag_drop_val = 0, None
         if self.frag_last is not None and 0 < n - self.frag_last <= 30:
             self.sol_erda += n - self.frag_last
         self.frag_last = n
@@ -548,12 +590,19 @@ class HuntStats:
             self.gained_pct += (100 - last_pct) + pct
             self.gained_exp += int(max(0, need - last_exp)) + exp
             self.levels += 1
+        elif last_pct >= 1 and pct >= 1 and abs((exp / pct) / (last_exp / last_pct) - 1) > 0.002:
+            # 경험치와 % 비율이 안 맞음 = 숫자 하나를 잘못 읽음 (큰 화면에서 가끔).
+            # 3번 연달아 안 맞으면 지난번 값이 틀렸던 것 → 지금 값부터 다시 센다
+            self.bad_ratio += 1
+            if self.bad_ratio >= 3:
+                self.last, self.bad_ratio = (exp, pct), 0
+            return
         elif last_pct <= pct < last_pct + 5 and exp >= last_exp:
             self.gained_pct += pct - last_pct
             self.gained_exp += exp - last_exp
         else:                                            # 잘못 읽었거나 이상한 값 → 무시
             return
-        self.last = (exp, pct)
+        self.last, self.bad_ratio = (exp, pct), 0
 
     def snapshot(self):
         return {"pct": self.last[1] if self.last else None, "gained_pct": self.gained_pct,
@@ -610,6 +659,20 @@ BUFF_ROWS = {   # 버프 알림 줄 → (이름, 그 줄이 보는 아이콘 종
 RUNE_COOLDOWN = 15 * 60     # 룬을 쓰면 15분 동안은 새 룬이 안 뜬다
 HUNT_GAP_SECONDS = 60       # 경험치가 이만큼 안에 다시 오르면 그 사이도 사냥한 시간
 POTION_SOUND = APP_DIR / "sounds" / "chime.wav"     # 띠링 띠링
+
+
+UI_BASE_H = 768    # 게임 UI 가 원래 크기(1:1)로 그려지는 화면 높이 (1024×768, 1366×768)
+
+
+def ui_view(full):
+    """(UI 기준 크기 화면, 배율). 1920×1080 처럼 큰 화면은 게임이 768 높이 화면을 늘려 그리므로
+    768 높이로 줄인 그림에서 아이콘·창 위치를 찾고, 글자는 원래 그림에서 배율만큼 키운 자리를 읽는다."""
+    if full is None or full.shape[0] <= UI_BASE_H + 32:
+        return full, 1.0
+    s = min(full.shape[0] / UI_BASE_H, full.shape[1] / 1366)    # 창 제목줄이 같이 찍혀도 폭으로 바로잡는다
+    if s < 1.05:
+        return full, 1.0
+    return cv2.resize(full, (round(full.shape[1] / s), UI_BASE_H), interpolation=cv2.INTER_AREA), s
 
 
 def _hue_sat(img):
@@ -669,25 +732,36 @@ def find_potions(full):
             ay, ax = y + y0, x + x0 - dx
             if ay < 1 or ax < 1 or ay + 30 > H or ax + 30 > W:
                 continue
-            top_line = full[ay - 1, ax:ax + 30].astype(int).mean()
-            left_line = min(full[ay:ay + 30, ax - 1].astype(int).mean(),
-                            full[ay:ay + 30, max(0, ax - 2)].astype(int).mean())
-            if top_line < 45 and left_line < 45:           # 버프 칸이 맞는지 (게임 화면의 노란 글씨 제외)
+            # 버프 칸이 맞는지: 칸 테두리가 있고, 바로 옆(32px)에도 버프 칸이 이어져 있어야 한다
+            # (게임 화면의 노란 글씨 · 배경의 초록 불빛 제외)
+            if _buff_slot(full, ax, ay) and (_buff_slot(full, ax - 32, ay, True) or _buff_slot(full, ax + 32, ay, True)):
                 found.append((kind, int(ax), int(ay)))
     return found
 
 
-def _buff_digit_mask(icon):
+def _buff_slot(full, ax, ay, loose=False):
+    """(ax, ay) 에 30x30 버프 칸이 있는지: 위 · 왼쪽에 어두운 칸 테두리, 안에는 아이콘(밝은 그림).
+    loose: 이웃 칸 확인용 — 마우스 커서가 왼쪽 테두리를 가릴 수 있어 위 테두리와 아이콘만 본다."""
+    H, W = full.shape[:2]
+    if ay < 1 or ax < 2 or ay + 30 > H or ax + 30 > W:
+        return False
+    top_line = full[ay - 1, ax:ax + 30].astype(int).mean()
+    left_line = min(full[ay:ay + 30, ax - 1].astype(int).mean(), full[ay:ay + 30, ax - 2].astype(int).mean())
+    inside = full[ay + 3:ay + 27, ax + 3:ax + 27].max(axis=2).mean()
+    return top_line < 45 and (loose or left_line < 45) and inside > 90
+
+
+def _buff_digit_mask(icon, dark_v=45, ring_ratio=0.55):
     i = icon.astype(int)
     v = i.max(axis=2)
     cand = ((i[..., 0] < 40) & (v > 110) & (i[..., 1] > 90) & (i[..., 2] > 90)).astype(np.uint8)
-    dark = (v < 45).astype(np.uint8)
+    dark = (v < dark_v).astype(np.uint8)
     n, lab, st, _ = cv2.connectedComponentsWithStats(cand, connectivity=4)
     keep = np.zeros(cand.shape, bool)
     for k in range(1, n):
         comp = (lab == k).astype(np.uint8)
         ring = cv2.dilate(comp, np.ones((3, 3), np.uint8)) - comp
-        if ring.sum() and (ring & dark).sum() / ring.sum() >= 0.55 and st[k, 4] >= 3:
+        if ring.sum() and (ring & dark).sum() / ring.sum() >= ring_ratio and st[k, 4] >= 3:
             keep |= comp.astype(bool)             # 검은 테두리로 둘러싸인 노란 글자만
     return keep
 
@@ -702,24 +776,50 @@ def _glyph_dist(m, v):
     return min(int(np.sum(np.hstack([z, a]) != b)), int(np.sum(np.hstack([a, z]) != b)))
 
 
+def _bbox(m):
+    ys, xs = np.where(m)
+    return m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+def _read_buff_text_scaled(icon):
+    """늘려 그린 큰 화면의 버프 아이콘 시간 글자. 글자마다 원래 크기 글꼴로 줄여 비교한다."""
+    m = _buff_digit_mask(icon, dark_v=70, ring_ratio=0.5)      # 늘리면서 번진 검은 테두리도 테두리로
+    glyphs = [_bbox(m[:, a:b]) for a, b in _col_spans(m)]
+    if not glyphs:
+        return ""
+    hd = max(g.shape[0] for g in glyphs)
+    k = hd / 9                                                  # 원래 숫자 높이 9px
+    text = ""
+    for g in glyphs:
+        if g.shape[0] < hd * 0.8:                               # 낮은 글자 = ':'
+            text += ":" if g.shape[0] >= hd * 0.4 else "?"
+            continue
+        best = (1.0, "?")
+        for ch, fv in BUFF_FONT_BOX:
+            if ch == ":" or abs(g.shape[1] - fv.shape[1] * k) > max(1.5, 0.3 * fv.shape[1] * k):
+                continue
+            r = cv2.resize(g.astype(np.float32), (fv.shape[1], fv.shape[0]), interpolation=cv2.INTER_AREA) > 0.5
+            best = min(best, (float(np.mean(r != fv)), ch))
+        text += best[1] if best[0] <= 0.2 else "?"
+    return text
+
+
+BUFF_FONT_BOX = [(ch, _bbox(v)) for ch, vs in BUFF_DIGITS.items() for v in vs]
+
+
 def read_buff_seconds(icon):
     """버프 아이콘 가운데 노란 시간 글자('1:57', '47')를 초로. 없거나 못 읽으면 None."""
     if not BUFF_DIGITS:
         return None
-    m = _buff_digit_mask(icon)
-    occ = m.any(axis=0)
-    text, i = "", 0
-    while i < len(occ):
-        if occ[i]:
-            j = i
-            while j < len(occ) and occ[j]:
-                j += 1
+    if icon.shape[0] != 30:
+        text = _read_buff_text_scaled(icon)
+    else:
+        m = _buff_digit_mask(icon)
+        text = ""
+        for i, j in _col_spans(m):
             g = m[6:24, i:j]
             best = min((_glyph_dist(g, v), ch) for ch, vs in BUFF_DIGITS.items() for v in vs)
             text += best[1] if best[0] <= max(4, int(g.sum() * 0.15)) else "?"
-            i = j
-        else:
-            i += 1
     mm = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
     if mm:
         return int(mm.group(1)) * 60 + int(mm.group(2))
@@ -852,9 +952,9 @@ SOL_GAUGE = _load_asset("sol_gauge.png")     # 솔 에르다 창의 게이지 �
 MESO_FIELD = _load_asset("meso_field.png")   # 인벤토리 아래 금화 + 메소 칸
 
 
-def _white_text(img):
+def _white_text(img, thr=170):
     """흰 글자만 검게, 나머지는 하얗게 (보라 테두리 · 배경 제거)."""
-    m = 255 - (img.min(axis=2) > 170).astype(np.uint8) * 255
+    m = 255 - (img.min(axis=2) > thr).astype(np.uint8) * 255
     m = cv2.copyMakeBorder(m, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
     return cv2.cvtColor(m, cv2.COLOR_GRAY2BGR)
 
@@ -875,38 +975,89 @@ def _col_spans(mask):
     return out
 
 
-def read_fragments(full):
+def read_fragments(full, ui=None, s=1.0):
     """솔 에르다 창 오른쪽의 조각 개수. 창이 없거나 못 읽으면 None.
-    글자 인식이 짧은 숫자('21')는 잘 못 읽어서, 같은 글꼴인 왼쪽 게이지의 '/1000' 을 뒤에 붙여 '21/1000' 으로 읽는다."""
+    글자 인식이 짧은 숫자('21')는 잘 못 읽어서, 같은 글꼴인 왼쪽 게이지의 '/1000' 을 뒤에 붙여 '21/1000' 으로 읽는다.
+    큰 화면(s > 1)은 ui(768 높이로 줄인 화면)에서 창을 찾고 글자는 원래 화면(full)에서 읽는다."""
     if SOL_GAUGE is None or SOL_CLOSE is None or _OCR is None or full is None:
         return None
-    H, W = full.shape[:2]
+    ui = full if ui is None else ui
+    H = ui.shape[0]
     y0 = H // 2
-    lower = full[y0:]
-    # 숫자 줄의 왼쪽 위 = × 에서 (-140, +36), 게이지 왼쪽 끝에서 (-3, 0)
-    for tmpl, dx, dy, thr in ((SOL_CLOSE, -140, 36, 0.9), (SOL_GAUGE, -3, 0, 0.85)):
+    lower = ui[y0:]
+    scaled = s > 1.01
+    # 숫자 줄의 왼쪽 위 = × 에서 (-140, +36), 게이지 왼쪽 끝에서 (-3, 0). 줄인 화면은 흐려서 기준을 조금 낮춘다
+    for tmpl, dx, dy, thr in ((SOL_CLOSE, -140, 36, 0.78 if scaled else 0.9),
+                              (SOL_GAUGE, -3, 0, 0.82 if scaled else 0.85)):
         _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(lower, tmpl, cv2.TM_CCOEFF_NORMED))
         if v >= thr:
             break
     else:
         return None
     x, y = x + dx, y + y0 + dy
-    row = full[y:y + 18, max(0, x):x + 160]
-    if row.shape[:2] != (18, 160):
+    rh, rw, split = round(18 * s), round(160 * s), round(88 * s)
+    X, Y = round(x * s), round(y * s)
+    row = full[Y:Y + rh, max(0, X):X + rw]
+    if 0 < -X < 10 and row.shape[0] == rh:              # 창이 화면 왼쪽 끝에 붙어 몇 px 잘림 → 검게 채움
+        row = cv2.copyMakeBorder(row, 0, 0, -X, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    if row.shape[:2] != (rh, rw):
         return None
-    m = row.min(axis=2) > 170
-    left, right = _col_spans(m[:, :88]), _col_spans(m[:, 88:])
+    wt = 130 if scaled else 170                         # 늘린 화면은 흰 글자가 덜 밝다
+    m = row.min(axis=2) > wt
+    left, right = _col_spans(m[:, :split]), _col_spans(m[:, split:])
     if len(left) < 5 or not right:
         return None
-    count = row[:, max(88, 88 + right[0][0] - 2):88 + right[-1][1] + 2]
+    if scaled:      # 늘려 그린 글자는 글자 인식이 자주 틀려서(17 → 11) 큰 화면 숫자 모양과 직접 비교한다
+        Xc = max(0, X)                                  # 위아래로 3px 넉넉히 잘라 숫자 모양을 조금씩 옮겨 가며 맞춘다
+        band = full[max(0, Y - 3):Y + rh + 3, Xc:X + rw]
+        if X < 0:
+            band = cv2.copyMakeBorder(band, 0, 0, -X, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        return _read_count_scaled(band, [(a + split, b + split) for a, b in right], s)
+    count = row[:, max(split, split + right[0][0] - 2):split + right[-1][1] + 2]
     tail = row[:, left[-5][0]:left[-1][1] + 2]          # '/1000'
-    img = _white_text(np.hstack([count, np.zeros((18, 3, 3), np.uint8), tail]))
+    img = _white_text(np.hstack([count, np.zeros((rh, 3, 3), np.uint8), tail]), wt)
     for scale in (2, 3):
         t = "".join(ocr_lines(img, scale)).replace(" ", "").translate(DIGIT_LOOKALIKE)   # 픽셀 글꼴 4 → 'H' 등
         mm = re.fullmatch(r"(\d{1,4})/\d+", t)
         if mm:
             return int(mm.group(1))
     return None
+
+
+def _load_sol_digits():
+    try:
+        z = np.load(ASSETS / "sol_digits_big.npz")
+        return [(chr(int(k.split("_")[0])), z[k].astype(np.float32)) for k in z.files]
+    except Exception:
+        return []
+
+
+SOL_DIGITS_BIG = _load_sol_digits()   # 1920×1080 솔 에르다 창 숫자 모양 (흑백 밝기, 글자 ± 1px)
+
+
+def _read_count_scaled(band, spans, s):
+    """큰 화면 솔 에르다 창의 조각 개수. 숫자마다 가장 닮은 모양을 고르고, 애매하면(점수 낮음 · 2등과 비슷) 안 읽는다.
+    band: 숫자 줄 + 위아래 3px, spans: 숫자 칸 [(시작 x, 끝 x)]. 숫자 모양은 1920×1080(배율 1.406)에서 떠 온 것."""
+    if not SOL_DIGITS_BIG or not 1 <= len(spans) <= 4:
+        return None
+    k = s / (1080 / 768)
+    g_all = band.min(axis=2).astype(np.float32)
+    text = ""
+    for a, b in spans:
+        region = g_all[:, max(0, a - 3):b + 3]
+        scores = {}
+        for ch, t in SOL_DIGITS_BIG:
+            if abs(k - 1) > 0.02:
+                t = cv2.resize(t, (max(1, round(t.shape[1] * k)), max(1, round(t.shape[0] * k))))
+            if abs(t.shape[1] - 2 - (b - a)) > 2 or t.shape[0] > region.shape[0] or t.shape[1] > region.shape[1]:
+                continue
+            v = float(cv2.matchTemplate(region, t, cv2.TM_CCOEFF_NORMED).max())
+            scores[ch] = max(scores.get(ch, -1.0), v)
+        ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+        if not ranked or ranked[0][1] < 0.85 or (len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 0.05):
+            return None
+        text += ranked[0][0]
+    return int(text)
 
 
 def parse_meso(text):
@@ -924,26 +1075,30 @@ def parse_meso(text):
     return eok * 10 ** 8 + man * 10 ** 4 + rest
 
 
-def read_meso(full):
-    """인벤토리가 열려 있으면 보유 메소. 아니면 None."""
+def read_meso(full, ui=None, s=1.0):
+    """인벤토리가 열려 있으면 보유 메소. 아니면 None.
+    큰 화면(s > 1)은 ui(768 높이로 줄인 화면)에서 메소 칸을 찾고 글자는 원래 화면(full)에서 읽는다."""
     if MESO_FIELD is None or _OCR is None or full is None:
         return None
+    scaled = s > 1.01
+    big, ui = full, (full if ui is None else ui)
+    full = ui
     # 반으로 줄인 화면에서 먼저 대충 찾고(4배 빠름), 그 근처만 원래 크기로 다시 확인
     small = cv2.resize(full, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
     tsmall = cv2.resize(MESO_FIELD, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
     _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(small, tsmall, cv2.TM_CCOEFF_NORMED))
-    if v < 0.75:
+    if v < (0.7 if scaled else 0.75):
         return None
     x0, y0 = max(0, x * 2 - 6), max(0, y * 2 - 6)
     near = full[y0:y0 + MESO_FIELD.shape[0] + 12, x0:x0 + MESO_FIELD.shape[1] + 12]
     if near.shape[0] < MESO_FIELD.shape[0] or near.shape[1] < MESO_FIELD.shape[1]:
         return None
     _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(near, MESO_FIELD, cv2.TM_CCOEFF_NORMED))
-    if v < 0.9:
+    if v < (0.8 if scaled else 0.85):          # 인벤토리가 살짝 비쳐서 배경에 따라 0.9 아래로 내려가기도 한다
         return None
     x, y = x + x0, y + y0
-    field = full[max(0, y - 2):y + 20, x + 16:x + 175]
-    for t in ocr_lines(field, 3):
+    field = big[max(0, round((y - 2) * s)):round((y + 20) * s), round((x + 16) * s):round((x + 175) * s)]
+    for t in ocr_lines(field, 2 if scaled else 3):
         n = parse_meso(t)
         if n is not None:
             return n
@@ -2314,6 +2469,7 @@ class App:
                     full, msg, how = grabber.full_image()
                 except Exception as e:
                     full, msg, how = None, f"캡처 오류: {e}", ""
+                ui, ui_s = ui_view(full)              # 큰 화면은 768 높이로 줄인 그림에서 아이콘·창을 찾는다
 
                 mm, mmsg = grabber.minimap(full)       # 룬 + 맵 이동 감지(사냥 기록)에 항상 필요
 
@@ -2361,7 +2517,7 @@ class App:
                 # --- 룬 쿨타임 아이콘: 없던 아이콘이 새로 생기면 방금 룬을 쓴 것 (미니맵을 놓쳤을 때 대비)
                 if cfg["rune_enabled"] and full is not None and full.mean() >= 3 and now - last_cd_check >= 1.0:
                     last_cd_check = now
-                    seen = find_rune_cooldown(full)
+                    seen = find_rune_cooldown(ui)
                     used = cfg.get("rune_used_at")
                     if seen and cd_icon_seen is False and (used is None or now - used > 60):
                         self.root.after(0, self.mark_rune_used)
@@ -2419,7 +2575,7 @@ class App:
                         if now - loot[key + "_at"] < every:
                             continue
                         loot[key + "_at"] = now
-                        n = reader(full)
+                        n = reader(full, ui, ui_s)
                         if n is not None and n == loot[key]:
                             upd(n)
                         loot[key] = n
@@ -2430,7 +2586,7 @@ class App:
                 # --- 비약·부스터: 버프창에서 아이콘을 찾고, 노란 시간 글자가 설정한 시점 이하가 되면 알림
                 potion = {}
                 if full is not None and full.mean() >= 3 and now - last_potion_find > 2.0:
-                    potion_cells, last_potion_find = find_potions(full), now
+                    potion_cells, last_potion_find = find_potions(ui), now
                 for kind, (_, kinds) in BUFF_ROWS.items():
                     ps = cfg["potion_settings"][kind]
                     st = pstate.setdefault(kind, {"low": 0, "alerted": False, "last": 0.0, "low_seen": 0.0})
@@ -2438,14 +2594,17 @@ class App:
                         if full is not None else []
                     icons, secs_list = [], []
                     for x, y in cells:
-                        icon = full[y:y + 30, x:x + 30]
-                        icons.append(icon.copy())
-                        secs_list.append(read_buff_seconds(icon))
+                        icons.append(ui[y:y + 30, x:x + 30].copy())
+                        if ui_s > 1.01:                    # 시간 글자는 원래 크기 그림에서 읽는다
+                            X, Y, n = round(x * ui_s), round(y * ui_s), round(30 * ui_s)
+                            secs_list.append(read_buff_seconds(full[Y:Y + n, X:X + n]))
+                        else:
+                            secs_list.append(read_buff_seconds(full[y:y + 30, x:x + 30]))
                     known = [t for t in secs_list if t is not None]
                     secs = min(known) if known else None          # 가장 먼저 끝나는 것 기준
                     active = bool(cells)
                     if kind == "booster":
-                        active, secs = self.booster_secs(full, boost, now) if ps["enabled"] else (False, None)
+                        active, secs = self.booster_secs(ui, boost, now) if ps["enabled"] else (False, None)
                     status = "off" if not ps["enabled"] else ("watch" if active else "wait")
                     if ps["enabled"] and active:
                         if secs is not None and secs <= ps["before"]:
