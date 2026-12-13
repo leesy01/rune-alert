@@ -1788,6 +1788,7 @@ class App:
             self.root.after(300, lambda: self.root.iconbitmap(str(icon)))
         self.set_state("idle", "‘감시 시작’을 누르면 미니맵을 찾아 지켜볼게요.")
         self.set_exp("idle", "감시를 시작하면 경험치가 오르는지 볼게요")
+        self.fit_on_screen()
         self.show_stats(None)
         self.refresh_sources()
         if self.cfg.get("pip_enabled"):
@@ -1795,6 +1796,22 @@ class App:
         if self.cfg.get("auto_start", True):        # 마을에선 안 울리니 켜자마자 감시
             self.set_state("search", "곧 감시를 시작해요…")
             self.root.after(1000, lambda: None if self.running else self.start())
+
+    def fit_on_screen(self):
+        """창이 화면 아래로 잘리지 않게: 작업 표시줄을 뺀 화면 안 가운데에 놓는다."""
+        try:
+            self.root.update_idletasks()
+            wa = wt.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(wa), 0)   # SPI_GETWORKAREA (주 모니터)
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            r = wt.RECT()
+            ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r))
+            w, h = r.right - r.left, r.bottom - r.top          # 제목 표시줄까지 포함한 실제 크기
+            x = wa.left + max(0, (wa.right - wa.left - w) // 2)
+            y = wa.top + max(0, (wa.bottom - wa.top - h) // 2)
+            ctypes.windll.user32.SetWindowPos(hwnd, 0, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010)  # 크기 유지 · 순서 유지 · 포커스 안 뺏음
+        except Exception:
+            pass
 
     def card(self, parent):
         frame = ctk.CTkFrame(parent, fg_color=C["card"], corner_radius=16,
