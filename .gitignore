@@ -4,3 +4,8 @@ __pycache__/
 today.json
 config.json
 history.json
+
+# exe 만들 때 생기는 것
+build/
+dist/
+*.spec

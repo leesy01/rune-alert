@@ -15,6 +15,7 @@ import os
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -55,8 +56,10 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = APP_DIR / "config.json"
+APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
+# 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
+DATA_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
+CONFIG_PATH = DATA_DIR / "config.json"
 SOUNDS_DIR = APP_DIR / "sounds"     # 여기에 .wav 를 넣으면 알림 소리 목록에 나타난다
 EXP_VOICE = APP_DIR / "voices" / "exp_stop.wav"   # "경험치가 오르지 않고 있어요"
 DEFAULT_EXE = "maplestory.exe"
@@ -432,8 +435,8 @@ def read_exp(full, band):
     return (exp, pct) if 0 <= pct < 100 else None
 
 
-STATS_PATH = APP_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
-HISTORY_PATH = APP_DIR / "history.json"   # 날짜별 사냥 기록 {"2026-12-10": {...}}
+STATS_PATH = DATA_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
+HISTORY_PATH = DATA_DIR / "history.json"   # 날짜별 사냥 기록 {"2026-12-10": {...}}
 HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "meso", "sol_erda")
 
 
@@ -833,6 +836,10 @@ def ocr_lines(img_bgr, scale=3):
         return []
 
 
+DIGIT_LOOKALIKE = str.maketrans({"H": "4", "O": "0", "o": "0", "D": "0", "l": "1", "I": "1", "|": "1",
+                                 "S": "5", "s": "5", "B": "8", "Z": "2", "z": "2", "G": "6", "q": "9"})
+
+
 def _load_asset(name):
     try:
         return cv2.imdecode(np.fromfile(str(ASSETS / name), np.uint8), cv2.IMREAD_COLOR)
@@ -840,7 +847,8 @@ def _load_asset(name):
         return None
 
 
-SOL_GAUGE = _load_asset("sol_gauge.png")     # 솔 에르다 창의 게이지 막대 왼쪽 끝
+SOL_CLOSE = _load_asset("sol_close.png")     # 솔 에르다 창 오른쪽 위 × (게이지가 얼마나 찼든 그대로라 먼저 찾는다)
+SOL_GAUGE = _load_asset("sol_gauge.png")     # 솔 에르다 창의 게이지 막대 왼쪽 끝 (× 가 가려졌을 때)
 MESO_FIELD = _load_asset("meso_field.png")   # 인벤토리 아래 금화 + 메소 칸
 
 
@@ -870,16 +878,20 @@ def _col_spans(mask):
 def read_fragments(full):
     """솔 에르다 창 오른쪽의 조각 개수. 창이 없거나 못 읽으면 None.
     글자 인식이 짧은 숫자('21')는 잘 못 읽어서, 같은 글꼴인 왼쪽 게이지의 '/1000' 을 뒤에 붙여 '21/1000' 으로 읽는다."""
-    if SOL_GAUGE is None or _OCR is None or full is None:
+    if SOL_GAUGE is None or SOL_CLOSE is None or _OCR is None or full is None:
         return None
     H, W = full.shape[:2]
     y0 = H // 2
-    res = cv2.matchTemplate(full[y0:], SOL_GAUGE, cv2.TM_CCOEFF_NORMED)
-    _, v, _, (x, y) = cv2.minMaxLoc(res)
-    if v < 0.85:
+    lower = full[y0:]
+    # 숫자 줄의 왼쪽 위 = × 에서 (-140, +36), 게이지 왼쪽 끝에서 (-3, 0)
+    for tmpl, dx, dy, thr in ((SOL_CLOSE, -140, 36, 0.9), (SOL_GAUGE, -3, 0, 0.85)):
+        _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(lower, tmpl, cv2.TM_CCOEFF_NORMED))
+        if v >= thr:
+            break
+    else:
         return None
-    y += y0
-    row = full[y:y + 18, max(0, x - 3):x + 157]
+    x, y = x + dx, y + y0 + dy
+    row = full[y:y + 18, max(0, x):x + 160]
     if row.shape[:2] != (18, 160):
         return None
     m = row.min(axis=2) > 170
@@ -890,7 +902,7 @@ def read_fragments(full):
     tail = row[:, left[-5][0]:left[-1][1] + 2]          # '/1000'
     img = _white_text(np.hstack([count, np.zeros((18, 3, 3), np.uint8), tail]))
     for scale in (2, 3):
-        t = "".join(ocr_lines(img, scale)).replace(" ", "")
+        t = "".join(ocr_lines(img, scale)).replace(" ", "").translate(DIGIT_LOOKALIKE)   # 픽셀 글꼴 4 → 'H' 등
         mm = re.fullmatch(r"(\d{1,4})/\d+", t)
         if mm:
             return int(mm.group(1))
