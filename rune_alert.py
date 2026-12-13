@@ -11,6 +11,10 @@ import ctypes.wintypes as wt
 import json
 import re
 import os
+import shutil
+import tempfile
+import urllib.request
+import zipfile
 # numpy(OpenBLAS)가 CPU 수만큼 계산용 메모리를 미리 잡는다(수백 MB). 이 앱은 큰 계산이 없어 1개면 충분.
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
@@ -56,6 +60,8 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.0"   # 올릴 때마다 Release 태그와 맞춘다
+UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
 DATA_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
@@ -78,6 +84,7 @@ DEFAULT_CONFIG = {
     "rune_enabled": True,       # 룬 알림 켜기/끄기
     "exp_enabled": False,       # 사냥 확인(경험치) 켜기/끄기
     "exp_idle_seconds": 30,     # 이 시간 동안 경험치가 안 오르면 알림
+    "skip_version": "",         # 업데이트 창에서 "이 버전 건너뛰기" 한 버전
     "potion_enabled": True,     # (예전 설정, 지금은 potion_settings 사용)
     "potion_settings": {        # 비약별 알림: 켜짐, 몇 초 전에 알릴지, 반복 간격(0 = 안 함)
         # sound: 'voice' = 그 줄 목소리, 아니면 sounds 폴더의 소리 이름 (chime, marimba …)
@@ -99,16 +106,27 @@ DEFAULT_CONFIG = {
 
 # ---------------------------------------------------------------- 설정
 
+def _fits(default, v):
+    """설정 값이 기본값과 같은 종류인지 (깨진 설정 파일로 앱이 안 죽게)."""
+    if default is None:
+        return True
+    if isinstance(default, bool):
+        return isinstance(v, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, type(default))
+
+
 def load_config():
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if CONFIG_PATH.exists():
         try:
             saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG})
+            cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG and _fits(DEFAULT_CONFIG[k], v)})
             ps = {k: dict(v) for k, v in DEFAULT_CONFIG["potion_settings"].items()}
             for k, v in (saved.get("potion_settings") or {}).items():
                 if k in ps and isinstance(v, dict):
-                    ps[k].update(v)
+                    ps[k].update({kk: vv for kk, vv in v.items() if kk in ps[k] and _fits(ps[k][kk], vv)})
             cfg["potion_settings"] = ps
         except Exception:
             pass
@@ -477,6 +495,18 @@ def today_str():
     return time.strftime("%Y-%m-%d")
 
 
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def clean_history(h):
+    """history.json 이 깨졌거나 칸이 빠져도 앱이 안 죽게: 날짜별로 숫자 칸만 남기고 없는 칸은 0."""
+    if not isinstance(h, dict):
+        return {}
+    return {d: {k: (rec.get(k) if _num(rec.get(k)) else 0) for k in HISTORY_KEYS}
+            for d, rec in h.items() if isinstance(d, str) and isinstance(rec, dict)}
+
+
 class HuntStats:
     """오늘 사냥 기록: 얻은 경험치, 사냥한 시간. 자정(24:00)에 초기화된다."""
 
@@ -491,7 +521,7 @@ class HuntStats:
         self.frag_drop, self.frag_drop_val = 0, None
         self.bad_ratio = 0              # 경험치·% 비율이 연달아 안 맞은 횟수
         try:
-            self.history = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+            self.history = clean_history(json.loads(HISTORY_PATH.read_text(encoding="utf-8")))
         except Exception:
             pass
         self.clear()
@@ -514,7 +544,18 @@ class HuntStats:
     def load(self):
         try:
             d = json.loads(STATS_PATH.read_text(encoding="utf-8"))
-            if d.get("date") and d["date"] != today_str() and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) > 0:
+            if not isinstance(d, dict):
+                return
+            for k in list(d):                   # 숫자여야 할 칸에 이상한 값이 있으면 버린다
+                if k in HISTORY_KEYS and not _num(d[k]):
+                    del d[k]
+                elif k in ("meso_last", "frag_last") and d[k] is not None and not _num(d[k]):
+                    del d[k]
+                elif k == "last" and d[k] is not None and not (isinstance(d[k], list) and len(d[k]) == 2
+                                                                and all(_num(x) for x in d[k])):
+                    del d[k]
+            if isinstance(d.get("date"), str) and d["date"] != today_str() \
+                    and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) > 0:
                 self.history[d["date"]] = {k: d.get(k, 0) for k in HISTORY_KEYS}   # 앱을 끈 채 날이 바뀜
                 self.save_history()
                 self.meso_last, self.frag_last = d.get("meso_last"), d.get("frag_last")
@@ -1580,6 +1621,7 @@ class App:
         self.sources = []
         self.labels = []
         self.target = None
+        self.waiting_for_maple = False
         self.state = None
         self.stats = HuntStats()
         self.exp_idle_now = None
@@ -1613,7 +1655,10 @@ class App:
             pass
         titles = ctk.CTkFrame(head, fg_color="transparent")
         titles.pack(side="left", padx=12)
-        ctk.CTkLabel(titles, text="룬 알리미", font=f(22, True), text_color=C["text"]).pack(anchor="w")
+        trow = ctk.CTkFrame(titles, fg_color="transparent")
+        trow.pack(anchor="w")
+        ctk.CTkLabel(trow, text="룬 알리미", font=f(22, True), text_color=C["text"]).pack(side="left")
+        ctk.CTkLabel(trow, text=f"v{APP_VERSION}", font=f(11), text_color=C["sub"]).pack(side="left", padx=(8, 0), pady=(6, 0))
         ctk.CTkLabel(titles, text="룬이 뜨거나 사냥이 멈추면 알려줄게요", font=f(12),
                      text_color=C["sub"]).pack(anchor="w")
 
@@ -1789,6 +1834,7 @@ class App:
         self.set_state("idle", "‘감시 시작’을 누르면 미니맵을 찾아 지켜볼게요.")
         self.set_exp("idle", "감시를 시작하면 경험치가 오르는지 볼게요")
         self.fit_on_screen()
+        self.root.after(3000, self.check_update)
         self.show_stats(None)
         self.refresh_sources()
         if self.cfg.get("pip_enabled"):
@@ -1796,6 +1842,93 @@ class App:
         if self.cfg.get("auto_start", True):        # 마을에선 안 울리니 켜자마자 감시
             self.set_state("search", "곧 감시를 시작해요…")
             self.root.after(1000, lambda: None if self.running else self.start())
+
+    # ---- 자동 업데이트: GitHub Release 에 새 버전이 있으면 물어보고 받아서 바꿔 끼운다
+    def check_update(self):
+        if not (getattr(sys, "frozen", False) or os.environ.get("RUNE_ALERT_PRETEND_VERSION")):
+            return                                   # 소스로 실행할 땐 확인 안 함 (exe 일 때만)
+
+        def run():
+            shutil.rmtree(Path(tempfile.gettempdir()) / "rune-alert-update", ignore_errors=True)   # 지난 업데이트 찌꺼기
+            try:
+                info = fetch_latest_release()
+            except Exception:
+                return                               # 인터넷이 안 되면 그냥 넘어감
+            if info and info["version"] != self.cfg.get("skip_version"):
+                self.root.after(0, lambda: self.show_update(info))
+        threading.Thread(target=run, daemon=True).start()
+
+    def show_update(self, info):
+        dlg, f, _ = self.option_dialog(f"새 버전 {info['version']}이 나왔어요")
+        ctk.CTkLabel(dlg, text=f"지금 버전 {APP_VERSION} → 새 버전 {info['version']}", font=f(12),
+                     text_color=C["sub"]).pack(anchor="w", padx=20)
+        box = ctk.CTkTextbox(dlg, width=440, height=200, corner_radius=10, font=f(12), fg_color=C["field"],
+                             text_color=C["text"], wrap="word")
+        box.insert("1.0", re.sub(r"[*`]", "", info["notes"]).strip() or "바뀐 내용이 적혀 있지 않아요.")
+        box.configure(state="disabled")
+        box.pack(padx=20, pady=(8, 8))
+        msg = ctk.CTkLabel(dlg, text="업데이트하면 앱이 잠깐 꺼졌다가 새 버전으로 다시 켜져요. 사냥 기록 · 설정은 그대로예요.",
+                           font=f(11), text_color=C["sub"], wraplength=440, justify="left")
+        msg.pack(anchor="w", padx=20, pady=(0, 10))
+        bar = ctk.CTkFrame(dlg, fg_color="transparent")
+        bar.pack(fill="x", padx=20, pady=(0, 16))
+
+        def skip():
+            self.cfg["skip_version"] = info["version"]
+            save_config(self.cfg)
+            dlg.destroy()
+
+        def start():
+            for b in btns:
+                b.configure(state="disabled")
+            threading.Thread(target=lambda: self.install_update(
+                info, msg, lambda: [b.configure(state="normal") for b in btns if b.winfo_exists()]), daemon=True).start()
+        btns = [
+            ctk.CTkButton(bar, text="이 버전 건너뛰기", width=110, height=32, corner_radius=16, font=f(12),
+                          fg_color="transparent", hover_color=C["accent_soft"], text_color=C["sub"], command=skip),
+            ctk.CTkButton(bar, text="업데이트", width=96, height=32, corner_radius=16, font=f(12, True),
+                          fg_color=C["accent"], hover_color=C["accent_hover"], command=start),
+            ctk.CTkButton(bar, text="나중에", width=70, height=32, corner_radius=16, font=f(12),
+                          fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
+                          command=dlg.destroy),
+        ]
+        btns[0].pack(side="left")
+        btns[1].pack(side="right")
+        btns[2].pack(side="right", padx=(0, 8))
+        dlg.after(50, lambda: (dlg.lift(), dlg.focus_force(), dlg.grab_set()))
+
+    def install_update(self, info, msg, on_fail=None):
+        say = lambda t: self.root.after(0, lambda: msg.configure(text=t))
+        try:
+            work = Path(tempfile.gettempdir()) / "rune-alert-update"
+            shutil.rmtree(work, ignore_errors=True)
+            work.mkdir(parents=True)
+            zpath = work / "update.zip"
+            req = urllib.request.Request(info["url"], headers={"User-Agent": "rune-alert-updater"})
+            with urllib.request.urlopen(req, timeout=30) as r, open(zpath, "wb") as out:
+                total, done = int(r.headers.get("Content-Length") or info["size"] or 0), 0
+                while chunk := r.read(1 << 18):
+                    out.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        say(f"내려받는 중… {done * 100 // total}%  ({done >> 20} / {total >> 20} MB)")
+            say("압축 푸는 중…")
+            with zipfile.ZipFile(zpath) as z:
+                z.extractall(work / "new")
+            src = next(p.parent for p in (work / "new").rglob("_internal") if p.is_dir())
+            new_exe = next(src.glob("*.exe"))
+            script = work / "update.ps1"
+            script.write_text(UPDATER_PS1, encoding="utf-8-sig")
+            subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                              "-File", str(script), "-ProcId", str(os.getpid()), "-Src", str(src),
+                              "-Dst", str(DATA_DIR), "-NewExe", new_exe.name, "-OldExe", Path(sys.executable).name],
+                             creationflags=0x08000000)       # CREATE_NO_WINDOW
+            say("새 버전으로 다시 켜는 중…")
+            self.root.after(800, self.on_close)
+        except Exception as e:
+            say(f"업데이트를 못 했어요 ({type(e).__name__}). 나중에 다시 해 보거나 GitHub 에서 직접 받아 주세요.")
+            if on_fail:
+                self.root.after(0, on_fail)          # 버튼 다시 누를 수 있게
 
     def fit_on_screen(self):
         """창이 화면 아래로 잘리지 않게: 작업 표시줄을 뺀 화면 안 가운데에 놓는다."""
@@ -2350,15 +2483,32 @@ class App:
                 (s["kind"] == "monitor" and s["index"] == last.get("index")))), None)
         if idx is None:
             idx = next((i for i, s in enumerate(self.sources) if self.is_maple(s)), None)
-        if idx is None:
+        self.waiting_for_maple = idx is None
+        if idx is None:      # 게임이 아직 안 켜짐: 우선 모니터를 보고, 게임이 켜지면 그 창으로 바꾼다 (기억한 대상은 그대로 둠)
             idx = next(i for i, s in enumerate(self.sources) if s["kind"] == "monitor")
+            self.set_target(self.sources[idx], save=False)
+            self.root.after(3000, self.watch_for_maple)
+            return
         self.set_target(self.sources[idx])
 
-    def set_target(self, s, remember=None):
+    def watch_for_maple(self):
+        """게임보다 앱을 먼저 켰을 때: 메이플 창이 나타나면 감시 대상을 그 창으로 바꾼다."""
+        if not self.waiting_for_maple:
+            return
+        if find_window_by_exe(DEFAULT_EXE):
+            src = next((s for s in self.list_sources() if self.is_maple(s)), None)
+            if src:
+                self.waiting_for_maple = False
+                self.set_target(src)
+                return
+        self.root.after(3000, self.watch_for_maple)
+
+    def set_target(self, s, remember=None, save=True):
         self.target = dict(s)
         if remember is not None:
             self.cfg["remember_source"] = remember
-        if self.cfg.get("remember_source") or remember is None:
+            self.waiting_for_maple = False          # 직접 고른 대상이면 자동으로 안 바꿈
+        if save and (self.cfg.get("remember_source") or remember is None):
             self.cfg["source"] = {k: v for k, v in s.items() if k in ("kind", "exe", "title", "index")}
         save_config(self.cfg)
         self.update_source_card()
@@ -2819,6 +2969,32 @@ k32.SetEvent.argtypes = k32.CloseHandle.argtypes = (wt.HANDLE,)
 k32.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
 k32.WaitForSingleObject.restype = wt.DWORD
 _instance_mutex = None
+
+
+def fetch_latest_release():
+    """GitHub 의 최신 Release. 지금보다 새 버전이고 zip 이 있으면 {version, notes, url, size}, 아니면 None."""
+    req = urllib.request.Request(UPDATE_API, headers={"User-Agent": "rune-alert-updater",
+                                                      "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        data = json.load(r)
+    ver = lambda s: tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+    zips = [a for a in data.get("assets", []) if a.get("name", "").lower().endswith(".zip")]
+    tag = data.get("tag_name", "")
+    if data.get("draft") or data.get("prerelease") or not zips or ver(tag) <= ver(APP_VERSION):
+        return None
+    return {"version": tag.lstrip("vV"), "notes": data.get("body") or "",
+            "url": zips[0]["browser_download_url"], "size": zips[0].get("size", 0)}
+
+
+# 앱이 꺼지길 기다렸다가 새 파일로 바꿔 끼우고 다시 켜는 작은 도우미 (실행 중인 exe 는 자기를 덮어쓸 수 없어서)
+UPDATER_PS1 = r'''param($ProcId, $Src, $Dst, $NewExe, $OldExe)
+try { Wait-Process -Id $ProcId -Timeout 30 -ErrorAction Stop } catch {}
+Stop-Process -Id $ProcId -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 800
+robocopy (Join-Path $Src "_internal") (Join-Path $Dst "_internal") /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+Copy-Item -LiteralPath (Join-Path $Src $NewExe) -Destination (Join-Path $Dst $OldExe) -Force
+Start-Process -FilePath (Join-Path $Dst $OldExe) -WorkingDirectory $Dst -WindowStyle Normal
+'''
 
 
 def already_running():
