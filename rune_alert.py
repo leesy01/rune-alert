@@ -77,7 +77,7 @@ DEFAULT_CONFIG = {
     "exp_idle_seconds": 30,     # 이 시간 동안 경험치가 안 오르면 알림
     "potion_enabled": True,     # (예전 설정, 지금은 potion_settings 사용)
     "potion_settings": {        # 비약별 알림: 켜짐, 몇 초 전에 알릴지, 반복 간격(0 = 안 함)
-        "all": {"enabled": True, "before": 10, "repeat": 0},     # 초록·노랑 비약 함께
+        "all": {"enabled": True, "before": 10, "repeat": 0},     # 초록·노랑 비약 + 유니온 버프 함께
         "booster": {"enabled": True, "before": 10, "repeat": 0},  # 부스터 (100초 동안 몹이 더 나옴)
     },
     "auto_start": True,         # 앱을 켜면 바로 감시 시작
@@ -86,6 +86,9 @@ DEFAULT_CONFIG = {
     "remember_source": False,   # 이 설정 기억하기
     "use_voice": False,
     "voice_text": "룬이 생성되었습니다",
+    "pip_enabled": False,       # 작은 창(PIP)으로 룬까지 남은 시간 · 부스터 보기
+    "pip_pos": None,            # PIP 창 위치 [x, y]
+    "rune_used_at": None,       # 마지막으로 룬을 쓴 시각 (앱을 다시 켜도 15분 세기를 이어 간다)
 }
 
 
@@ -431,7 +434,7 @@ def read_exp(full, band):
 
 STATS_PATH = APP_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
 HISTORY_PATH = APP_DIR / "history.json"   # 날짜별 사냥 기록 {"2026-12-10": {...}}
-HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds")
+HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "meso", "sol_erda")
 
 
 def today_str():
@@ -441,10 +444,13 @@ def today_str():
 class HuntStats:
     """오늘 사냥 기록: 얻은 경험치, 사냥한 시간. 자정(24:00)에 초기화된다."""
 
-    FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda")
+    FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda",
+              "meso", "meso_last", "frag_last")
 
     def __init__(self):
         self.history = {}
+        self.meso_last = None       # 마지막으로 읽은 보유 메소 / 조각 수 (날이 바뀌어도 이어서 쓴다)
+        self.frag_last = None
         try:
             self.history = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
         except Exception:
@@ -463,7 +469,8 @@ class HuntStats:
         self.gained_exp = 0
         self.levels = 0
         self.hunt_seconds = 0.0
-        self.sol_erda = 0
+        self.sol_erda = 0           # 오늘 얻은 솔 에르다 조각
+        self.meso = 0               # 오늘 얻은 메소
 
     def load(self):
         try:
@@ -471,6 +478,7 @@ class HuntStats:
             if d.get("date") and d["date"] != today_str() and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) > 0:
                 self.history[d["date"]] = {k: d.get(k, 0) for k in HISTORY_KEYS}   # 앱을 끈 채 날이 바뀜
                 self.save_history()
+                self.meso_last, self.frag_last = d.get("meso_last"), d.get("frag_last")
             if d.get("date") == today_str():
                 for k in self.FIELDS:
                     if k in d:
@@ -484,7 +492,7 @@ class HuntStats:
                                              ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
-        if self.hunt_seconds or self.gained_pct or self.date in self.history:
+        if self.hunt_seconds or self.gained_pct or self.meso or self.sol_erda or self.date in self.history:
             self.history[self.date] = {k: getattr(self, k) for k in HISTORY_KEYS}
             self.save_history()
 
@@ -515,6 +523,18 @@ class HuntStats:
             return True
         return False
 
+    def update_meso(self, n):
+        """보유 메소를 읽을 때마다: 늘어난 만큼 더한다 (쓴 메소는 빼지 않음)."""
+        if self.meso_last is not None and 0 < n - self.meso_last <= 10 ** 10:
+            self.meso += n - self.meso_last
+        self.meso_last = n
+
+    def update_frag(self, n):
+        """조각 개수를 읽을 때마다: 늘어난 만큼 더한다 (쓴 조각은 빼지 않음)."""
+        if self.frag_last is not None and 0 < n - self.frag_last <= 30:
+            self.sol_erda += n - self.frag_last
+        self.frag_last = n
+
     def update(self, exp, pct):
         if self.last is None:
             self.last = (exp, pct)
@@ -535,7 +555,8 @@ class HuntStats:
     def snapshot(self):
         return {"pct": self.last[1] if self.last else None, "gained_pct": self.gained_pct,
                 "gained_exp": self.gained_exp, "levels": self.levels,
-                "hunt_seconds": self.hunt_seconds, "sol_erda": self.sol_erda}
+                "hunt_seconds": self.hunt_seconds, "sol_erda": self.sol_erda,
+                "meso": self.meso, "meso_last": self.meso_last, "frag_last": self.frag_last}
 
 
 def fmt_korean(n):
@@ -575,11 +596,15 @@ ASSETS = APP_DIR / "assets"
 POTIONS = {   # 버프창 아이콘 윗부분(병목)으로 찾는다. 시간이 지나 아이콘이 어두워져도 색상(색조)은 그대로라 찾을 수 있다.
     "green":  {"name": "초록", "label": "초록 비약", "icon": "bottle_teal.png", "thr": 0.85, "voice": "potion_green.wav"},
     "yellow": {"name": "노랑", "label": "노랑 비약", "icon": "bottle_yellow.png", "thr": 0.95, "voice": "potion_yellow.wav"},
+    # 유니온 버프는 색이 비슷한 아이콘이 많아 색조 대신 윗부분 모양으로 찾는다 (왼쪽 위 시계 표시 자리는 뺌)
+    "union_y": {"name": "유니온", "label": "유니온 버프 (노랑)", "icon": "union_yellow.png", "thr": 0.85, "shape": True},
+    "union_g": {"name": "유니온", "label": "유니온 버프 (초록)", "icon": "union_green.png", "thr": 0.85, "shape": True},
 }
 BUFF_ROWS = {   # 버프 알림 줄 → (이름, 그 줄이 보는 아이콘 종류)
-    "all": ("재물 획득의 비약", ["green", "yellow"]),
+    "all": ("비약 · 유니온 버프", ["green", "yellow", "union_y", "union_g"]),
     "booster": ("부스터", []),          # 아이콘이 아니라 화면 가운데 위 '남은시간' 상자를 읽는다
 }
+RUNE_COOLDOWN = 15 * 60     # 룬을 쓰면 15분 동안은 새 룬이 안 뜬다
 HUNT_GAP_SECONDS = 60       # 경험치가 이만큼 안에 다시 오르면 그 사이도 사냥한 시간
 POTION_SOUND = APP_DIR / "sounds" / "chime.wav"     # 띠링 띠링
 
@@ -595,6 +620,9 @@ def _load_potions():
         try:
             data = np.fromfile(str(ASSETS / p["icon"]), np.uint8)
             top = cv2.imdecode(data, cv2.IMREAD_COLOR)[:9]   # 시간 글자가 안 덮는 맨 윗부분
+            if p.get("shape"):
+                p["tmpl"], p["mask"] = top[:, 11:29].copy(), None
+                continue
             m = (cv2.cvtColor(top, cv2.COLOR_BGR2HSV)[..., 1] > 110).astype(np.float32)
             p["tmpl"], p["mask"] = _hue_sat(top), np.dstack([m, m])
         except Exception:
@@ -626,13 +654,16 @@ def find_potions(full):
     for kind, p in POTIONS.items():
         if p.get("tmpl") is None:
             continue
-        res = np.nan_to_num(cv2.matchTemplate(feats, p["tmpl"], cv2.TM_CCORR_NORMED, mask=p["mask"]))
+        if p.get("shape"):
+            res, dx = np.nan_to_num(cv2.matchTemplate(area, p["tmpl"], cv2.TM_CCOEFF_NORMED)), 11
+        else:
+            res, dx = np.nan_to_num(cv2.matchTemplate(feats, p["tmpl"], cv2.TM_CCORR_NORMED, mask=p["mask"])), 0
         while True:
             y, x = np.unravel_index(res.argmax(), res.shape)
             if res[y, x] < p["thr"]:
                 break
             res[max(0, y - 14):y + 14, max(0, x - 14):x + 14] = -1
-            ay, ax = y + y0, x + x0
+            ay, ax = y + y0, x + x0 - dx
             if ay < 1 or ax < 1 or ay + 30 > H or ax + 30 > W:
                 continue
             top_line = full[ay - 1, ax:ax + 30].astype(int).mean()
@@ -739,6 +770,182 @@ def find_booster(full):
         text += str(SEVEN_SEG[segs])
     secs = int(text) if text else None
     return True, (secs if secs is not None and secs <= 100 else None)
+
+
+# ---------------------------------------------------------------- 룬 쿨타임 (버프창 아이콘)
+# 룬을 쓰면 버프창에 회색 룬 아이콘이 생기고, 이 아이콘이 있는 동안은 새 룬이 뜨지 않는다.
+# 왼쪽 아래 숫자는 가리므로 아이콘 윗부분만으로 찾는다.
+
+def _load_rune_cd():
+    try:
+        icon = cv2.imdecode(np.fromfile(str(ASSETS / "rune_cooldown.png"), np.uint8), cv2.IMREAD_COLOR)
+        return icon[1:18, 2:28]
+    except Exception:
+        return None
+
+
+RUNE_CD_TMPL = _load_rune_cd()
+
+
+def find_rune_cooldown(full):
+    """버프창(화면 오른쪽 위)에 룬 쿨타임 아이콘이 있으면 True."""
+    if RUNE_CD_TMPL is None or full is None:
+        return False
+    H, W = full.shape[:2]
+    area = full[0:int(H * 0.45), W // 2:]
+    if area.shape[0] < 40 or area.shape[1] < 40:
+        return False
+    res = cv2.matchTemplate(area, RUNE_CD_TMPL, cv2.TM_CCOEFF_NORMED)
+    return float(np.nan_to_num(res).max()) >= 0.8
+
+
+# ---------------------------------------------------------------- 메소 · 솔 에르다 조각 (Windows 글자 인식)
+# 메소는 인벤토리를 열었을 때 아래 메소 칸을, 조각은 화면 아래 솔 에르다 창의 오른쪽 숫자를 읽는다.
+
+try:
+    import asyncio
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.globalization import Language
+    from winrt.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat, BitmapAlphaMode
+    from winrt.windows.storage.streams import DataWriter
+    _OCR = OcrEngine.try_create_from_language(Language("ko"))
+except Exception:
+    _OCR = None
+
+
+def ocr_lines(img_bgr, scale=3):
+    """그림 속 글자 줄 목록 (Windows 기본 글자 인식, 한국어)."""
+    if _OCR is None or img_bgr is None or img_bgr.size == 0:
+        return []
+    img = cv2.resize(img_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    bgra = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+    h, w = bgra.shape[:2]
+    try:
+        dw = DataWriter()
+        dw.write_bytes(bgra.tobytes())
+        bmp = SoftwareBitmap.create_copy_from_buffer(dw.detach_buffer(), BitmapPixelFormat.BGRA8, w, h,
+                                                     BitmapAlphaMode.PREMULTIPLIED)
+
+        async def run():
+            return await _OCR.recognize_async(bmp)
+        return [ln.text for ln in asyncio.run(run()).lines]
+    except Exception:
+        return []
+
+
+def _load_asset(name):
+    try:
+        return cv2.imdecode(np.fromfile(str(ASSETS / name), np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+SOL_GAUGE = _load_asset("sol_gauge.png")     # 솔 에르다 창의 게이지 막대 왼쪽 끝
+MESO_FIELD = _load_asset("meso_field.png")   # 인벤토리 아래 금화 + 메소 칸
+
+
+def _white_text(img):
+    """흰 글자만 검게, 나머지는 하얗게 (보라 테두리 · 배경 제거)."""
+    m = 255 - (img.min(axis=2) > 170).astype(np.uint8) * 255
+    m = cv2.copyMakeBorder(m, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+    return cv2.cvtColor(m, cv2.COLOR_GRAY2BGR)
+
+
+def _col_spans(mask):
+    """글자가 있는 세로 구간 [(시작, 끝)]."""
+    occ = mask.any(axis=0)
+    out, i = [], 0
+    while i < len(occ):
+        if occ[i]:
+            j = i
+            while j < len(occ) and occ[j]:
+                j += 1
+            out.append((i, j))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def read_fragments(full):
+    """솔 에르다 창 오른쪽의 조각 개수. 창이 없거나 못 읽으면 None.
+    글자 인식이 짧은 숫자('21')는 잘 못 읽어서, 같은 글꼴인 왼쪽 게이지의 '/1000' 을 뒤에 붙여 '21/1000' 으로 읽는다."""
+    if SOL_GAUGE is None or _OCR is None or full is None:
+        return None
+    H, W = full.shape[:2]
+    y0 = H // 2
+    res = cv2.matchTemplate(full[y0:], SOL_GAUGE, cv2.TM_CCOEFF_NORMED)
+    _, v, _, (x, y) = cv2.minMaxLoc(res)
+    if v < 0.85:
+        return None
+    y += y0
+    row = full[y:y + 18, max(0, x - 3):x + 157]
+    if row.shape[:2] != (18, 160):
+        return None
+    m = row.min(axis=2) > 170
+    left, right = _col_spans(m[:, :88]), _col_spans(m[:, 88:])
+    if len(left) < 5 or not right:
+        return None
+    count = row[:, max(88, 88 + right[0][0] - 2):88 + right[-1][1] + 2]
+    tail = row[:, left[-5][0]:left[-1][1] + 2]          # '/1000'
+    img = _white_text(np.hstack([count, np.zeros((18, 3, 3), np.uint8), tail]))
+    for scale in (2, 3):
+        t = "".join(ocr_lines(img, scale)).replace(" ", "")
+        mm = re.fullmatch(r"(\d{1,4})/\d+", t)
+        if mm:
+            return int(mm.group(1))
+    return None
+
+
+def parse_meso(text):
+    t = text.replace(" ", "").replace(",", "").replace(".", "")
+    for wrong, right in (("역", "억"), ("악", "억"), ("익", "억"), ("엌", "억"),
+                         ("안", "만"), ("민", "만"), ("반", "만"), ("말", "만"),
+                         ("O", "0"), ("o", "0"), ("l", "1"), ("I", "1")):   # 글자 인식이 자주 헷갈리는 글자
+        t = t.replace(wrong, right)
+    m = re.fullmatch(r"(?:(\d+)억)?(?:(\d+)만)?(\d*)", t)
+    if not m or not any(m.groups()):
+        return None
+    eok, man, rest = (int(g) if g else 0 for g in m.groups())
+    if man >= 10000 or (m.group(1) or m.group(2)) and rest >= 10000:
+        return None
+    return eok * 10 ** 8 + man * 10 ** 4 + rest
+
+
+def read_meso(full):
+    """인벤토리가 열려 있으면 보유 메소. 아니면 None."""
+    if MESO_FIELD is None or _OCR is None or full is None:
+        return None
+    # 반으로 줄인 화면에서 먼저 대충 찾고(4배 빠름), 그 근처만 원래 크기로 다시 확인
+    small = cv2.resize(full, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    tsmall = cv2.resize(MESO_FIELD, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(small, tsmall, cv2.TM_CCOEFF_NORMED))
+    if v < 0.75:
+        return None
+    x0, y0 = max(0, x * 2 - 6), max(0, y * 2 - 6)
+    near = full[y0:y0 + MESO_FIELD.shape[0] + 12, x0:x0 + MESO_FIELD.shape[1] + 12]
+    if near.shape[0] < MESO_FIELD.shape[0] or near.shape[1] < MESO_FIELD.shape[1]:
+        return None
+    _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(near, MESO_FIELD, cv2.TM_CCOEFF_NORMED))
+    if v < 0.9:
+        return None
+    x, y = x + x0, y + y0
+    field = full[max(0, y - 2):y + 20, x + 16:x + 175]
+    for t in ocr_lines(field, 3):
+        n = parse_meso(t)
+        if n is not None:
+            return n
+    return None
+
+
+def fmt_meso_short(n):
+    """표에 넣을 짧은 메소: 1.23억, 4,560만, 9,999"""
+    n = int(n)
+    if n >= 10 ** 8:
+        return f"{n / 10 ** 8:.2f}억"
+    if n >= 10 ** 4:
+        return f"{n // 10 ** 4:,}만"
+    return f"{n:,}"
 
 
 def alert_potion(kind=None):
@@ -974,6 +1181,188 @@ EXP_COLORS = {"idle": C["gray"], "off": C["gray"], "search": "#F5B14C",
               "wait": "#F5B14C", "ok": C["mint"], "stopped": "#FF6B6B"}
 
 
+class PipWindow:
+    """게임 위에 떠 있는 작은 창: 룬이 뜰 때까지 남은 시간 + 부스터 남은 시간.
+    부스터가 알림 시점(기본 10초) 아래로 내려가면 빨갛게 깜빡인다. 끌어서 옮기고, 두 번 누르면 큰 창."""
+
+    W = 250
+
+    def __init__(self, app):
+        self.app = app
+        self.data = None
+        self.flash = False
+        self.drag = None
+        f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
+        win = self.win = ctk.CTkToplevel(app.root, fg_color=C["bg"])
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.attributes("-alpha", 0.93)
+        self.box = ctk.CTkFrame(win, fg_color=C["card"], corner_radius=0, border_width=2,
+                                border_color=C["line"], width=self.W)
+        self.box.pack(fill="both", expand=True)
+
+        top = ctk.CTkFrame(self.box, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=(8, 0))
+        self.rune_icon = None
+        try:
+            pil = Image.open(ASSETS / "icon_rune.png").convert("RGBA")
+            self.rune_icon = ctk.CTkImage(light_image=pil, size=(18, 18))
+        except Exception:
+            pass
+        ctk.CTkLabel(top, text=" 룬", image=self.rune_icon, compound="left", font=f(12, True),
+                     text_color=C["sub"]).pack(side="left")
+        close = ctk.CTkButton(top, text="×", width=22, height=22, corner_radius=11, font=f(14, True),
+                              fg_color="transparent", hover_color=C["accent_soft"], text_color=C["sub"],
+                              command=lambda: app.toggle_pip(False))
+        close.pack(side="right")
+        used = ctk.CTkButton(top, text="룬 씀", width=44, height=20, corner_radius=10, font=f(10, True),
+                             fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
+                             command=app.mark_rune_used)       # 자동으로 못 잡았을 때 눌러서 15분 세기
+        used.pack(side="right", padx=(0, 4))
+        self.rune_sub = ctk.CTkLabel(top, text="", font=f(10), text_color=C["sub"])
+        self.rune_sub.pack(side="right", padx=(0, 4))
+        self.rune_big = ctk.CTkLabel(self.box, text="--", font=f(28, True), text_color=C["text"], height=38)
+        self.rune_big.pack(anchor="w", padx=14)
+        self.rune_bar = ctk.CTkProgressBar(self.box, width=self.W - 28, height=6, corner_radius=3,
+                                           fg_color=C["field"], progress_color=C["rune"])
+        self.rune_bar.set(0)
+        self.rune_bar.pack(padx=14, pady=(0, 8))
+
+        self.boost_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=10)
+        self.boost_box.pack(fill="x", padx=10, pady=(0, 10))
+        try:
+            pil = Image.open(ASSETS / "icon_booster.png").convert("RGBA")
+            bimg = ctk.CTkImage(light_image=pil, size=(22, 22))
+        except Exception:
+            bimg = None
+        self.boost_name = ctk.CTkLabel(self.boost_box, text=" 부스터", image=bimg, compound="left",
+                                       font=f(12, True), text_color=C["text"])
+        self.boost_name.pack(side="left", padx=(8, 0), pady=6)
+        self.boost_val = ctk.CTkLabel(self.boost_box, text="--", font=f(15, True), text_color=C["sub"])
+        self.boost_val.pack(side="right", padx=10)
+
+        for wdg in self.all_widgets(win):
+            if wdg not in (close, used) and wdg.master not in (close, used):
+                wdg.bind("<ButtonPress-1>", self.on_press, add="+")
+                wdg.bind("<B1-Motion>", self.on_drag, add="+")
+                wdg.bind("<ButtonRelease-1>", self.on_release, add="+")
+                wdg.bind("<Double-Button-1>", lambda e: app.show_window(), add="+")
+
+        pos = app.cfg.get("pip_pos")
+        x, y = (pos if pos else (40, 160))
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        x, y = max(0, min(int(x), sw - 120)), max(0, min(int(y), sh - 80))
+        tk.Toplevel.wm_geometry(win, f"+{x}+{y}")        # 실제 화면 좌표 그대로 (배율 적용 안 함)
+        win.deiconify()
+        win.after(150, self.exclude_from_capture)
+        self.update(None)
+        self.tick()
+
+    @staticmethod
+    def all_widgets(w):
+        out = [w]
+        for c in w.winfo_children():
+            out += PipWindow.all_widgets(c)
+        return out
+
+    def exclude_from_capture(self):
+        """호환 공유(화면 그대로 캡처)일 때 이 창이 미니맵·버프창을 가려도 감지에 안 섞이게."""
+        try:
+            hwnd = user32.GetAncestor(self.win.winfo_id(), 2)     # GA_ROOT
+            user32.SetWindowDisplayAffinity(hwnd, 0x11)            # WDA_EXCLUDEFROMCAPTURE
+        except Exception:
+            pass
+
+    def on_press(self, e):
+        self.drag = (e.x_root - self.win.winfo_x(), e.y_root - self.win.winfo_y())
+
+    def on_drag(self, e):
+        if self.drag:
+            tk.Toplevel.wm_geometry(self.win, f"+{e.x_root - self.drag[0]}+{e.y_root - self.drag[1]}")
+
+    def on_release(self, e):
+        if self.drag:
+            self.drag = None
+            self.app.cfg["pip_pos"] = [self.win.winfo_x(), self.win.winfo_y()]
+            save_config(self.app.cfg)
+
+    def destroy(self):
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+    def tick(self):
+        """깜빡임 + 항상 위 유지."""
+        try:
+            if not self.win.winfo_exists():
+                return
+        except Exception:
+            return
+        self.flash = not self.flash
+        self.render()
+        self.win.attributes("-topmost", True)
+        self.win.after(350, self.tick)
+
+    def update(self, data):
+        self.data = data
+        self.render()
+
+    def render(self):
+        d = self.data
+        border = C["line"]
+        bar, bar_color = 0.0, C["rune"]
+        # --- 룬
+        if d is None:
+            big, sub, color = "--", "감시 꺼짐", C["gray"]
+        elif d["rune"] == "off":
+            big, sub, color = "꺼짐", "룬 알림이 꺼져 있어요", C["gray"]
+        elif d["rune_on"]:
+            big, sub, color = "룬 떴어요!", "얼른 풀러 가요", C["rune"]
+            border = C["rune"] if self.flash else C["line"]
+            bar = 1.0
+        elif d["cd_on"] and d["cd_left"] is not None:
+            left = int(d["cd_left"])
+            big = f"{left // 60}:{left % 60:02d}" if left > 0 else "곧 떠요"
+            sub, color = "룬 뜰 때까지", C["text"]
+            bar, bar_color = 1 - left / max(1, d["cd_total"]), C["accent"]
+        elif d["cd_on"]:
+            big, sub, color = "쿨타임 중", "다음 룬부터 시간을 셀게요", C["text"]
+            bar_color = C["accent"]
+        elif d["rune"] == "search":
+            big, sub, color = "--", "미니맵 찾는 중", "#F5B14C"
+        else:
+            big, sub, color = "곧 떠요", "룬 기다리는 중", C["mint"]
+            bar, bar_color = 1.0, C["mint"]
+        self.rune_big.configure(text=big, text_color=color)
+        self.rune_sub.configure(text=sub)
+        self.rune_bar.configure(progress_color=bar_color)
+        self.rune_bar.set(bar)
+        # --- 부스터
+        b = d.get("booster") if d else None
+        warn = False
+        if b is None:
+            val, vcolor = "--", C["sub"]
+        elif b["status"] == "off":
+            val, vcolor = "알림 꺼짐", C["gray"]
+        elif not b["active"] or b["secs"] is None:
+            val, vcolor = "안 쓰는 중", C["sub"]
+        elif b["secs"] <= d["booster_before"]:
+            warn = True
+            val, vcolor = f"다시 쓰세요! {b['secs']}초", "#FFFFFF"
+        else:
+            val, vcolor = f"{b['secs']}초", C["mint"]
+        if warn:
+            hot = "#E2525C" if self.flash else "#7A1F28"
+            self.boost_box.configure(fg_color=hot)
+            border = "#E2525C"
+        else:
+            self.boost_box.configure(fg_color=C["field"])
+        self.boost_val.configure(text=val, text_color=vcolor)
+        self.box.configure(border_color=border)
+
+
 class App:
     PREVIEW_W, PREVIEW_H = 330, 90
 
@@ -1032,6 +1421,11 @@ class App:
         self.vol_label.pack(side="left", padx=(6, 12))
         self.vol_slider.bind("<ButtonRelease-1>", lambda e: alert_potion())   # 놓으면 미리 듣기
         self.on_volume(VOLUME["value"], save=False)
+        self.pip = None
+        self.pip_btn = ctk.CTkButton(head, text="PIP 창", width=72, height=34, corner_radius=17, font=f(12, True),
+                                     command=self.toggle_pip)
+        self.pip_btn.pack(side="right", padx=(0, 8))
+        self.refresh_pip_btn()
 
         # --- 감시할 화면
         card = self.card(self.left)
@@ -1096,9 +1490,10 @@ class App:
         grid.pack(fill="x", padx=14, pady=(2, 10))
         grid.grid_columnconfigure((0, 1), weight=1, uniform="c")
         self.stat_values = {}
-        for i, (key, name) in enumerate([("gain", "얻은 경험치"), ("time", "사냥 시간")]):
+        for i, (key, name) in enumerate([("gain", "얻은 경험치"), ("time", "사냥 시간"),
+                                         ("meso", "얻은 메소"), ("frag", "솔 에르다 조각")]):
             cell = ctk.CTkFrame(grid, fg_color=C["field"], corner_radius=10)
-            cell.grid(row=0, column=i, sticky="ew", padx=3, pady=3)
+            cell.grid(row=i // 2, column=i % 2, sticky="ew", padx=3, pady=3)
             ctk.CTkLabel(cell, text=name, font=f(10), text_color=C["sub"]).pack(anchor="w", padx=10, pady=(5, 0))
             val = ctk.CTkLabel(cell, text="-", font=f(13, True), text_color=C["text"], height=18)
             val.pack(anchor="w", padx=10)
@@ -1106,25 +1501,26 @@ class App:
             sub.pack(anchor="w", padx=10, pady=(0, 5))
             self.stat_values[key] = (val, sub)
 
-        # --- 최근 7일
+        # --- 최근 7일 (표만)
         card = self.card(self.right)
         ctk.CTkLabel(card, text="최근 7일", font=f(12, True), text_color=C["text"]).pack(anchor="w", padx=14, pady=(10, 4))
         tbl = ctk.CTkFrame(card, fg_color="transparent")
         tbl.pack(fill="x", padx=14, pady=(0, 10))
-        for col, (w, name) in enumerate(((78, "날짜"), (78, "사냥 시간"), (70, "경험치"), (110, ""))):
+        for col, w in enumerate((80, 74, 62, 70, 40)):
             tbl.grid_columnconfigure(col, minsize=w)
+        for col, name in enumerate(("날짜", "사냥 시간", "경험치", "메소", "조각")):
             ctk.CTkLabel(tbl, text=name, font=f(10), text_color=C["sub"], height=16).grid(row=0, column=col, sticky="w")
         self.hist_rows = []
         for r_ in range(7):
             cells = [ctk.CTkLabel(tbl, text="", font=f(11, r_ == 0), text_color=C["text"], height=22, anchor="w")
-                     for _ in range(3)]
+                     for _ in range(5)]
             for col, c in enumerate(cells):
                 c.grid(row=r_ + 1, column=col, sticky="w")
-            bar = ctk.CTkProgressBar(tbl, width=104, height=6, corner_radius=3, fg_color=C["field"],
-                                     progress_color=C["accent"])
-            bar.grid(row=r_ + 1, column=3, sticky="w")
-            self.hist_rows.append((cells, bar))
+            self.hist_rows.append(cells)
         self.hist_shown = 0.0
+        ctk.CTkButton(card, text="📅 달력으로 보기", height=28, corner_radius=14, font=f(11, True),
+                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
+                      command=self.open_calendar).pack(fill="x", padx=14, pady=(0, 12))
 
         # --- 시작 버튼
         self.toggle_btn = ctk.CTkButton(self.left, text="감시 시작", height=48, corner_radius=24,
@@ -1151,7 +1547,7 @@ class App:
         bh = ctk.CTkFrame(bcard, fg_color="transparent")
         bh.pack(fill="x", padx=14, pady=(10, 2))
         ctk.CTkLabel(bh, text="알림", font=f(12, True), text_color=C["text"]).pack(side="left")
-        ctk.CTkLabel(bh, text="룬 · 사냥 · 비약 · 부스터를 지켜보고 알려줘요", font=f(10),
+        ctk.CTkLabel(bh, text="룬 · 사냥 · 비약 · 부스터 · 유니온 버프를 지켜보고 알려줘요", font=f(10),
                      text_color=C["sub"]).pack(side="left", padx=8)
         self.main_rows = {
             "rune": self.build_row(bcard, f, "룬", self.cfg["rune_enabled"],
@@ -1181,6 +1577,8 @@ class App:
         self.set_exp("idle", "감시를 시작하면 경험치가 오르는지 볼게요")
         self.show_stats(None)
         self.refresh_sources()
+        if self.cfg.get("pip_enabled"):
+            self.root.after(400, lambda: self.toggle_pip(True))
         if self.cfg.get("auto_start", True):        # 마을에선 안 울리니 켜자마자 감시
             self.set_state("search", "곧 감시를 시작해요…")
             self.root.after(1000, lambda: None if self.running else self.start())
@@ -1234,6 +1632,10 @@ class App:
             snap = self.stats.snapshot()
         put("gain", f"+{snap['gained_pct']:.3f}%", fmt_korean(snap["gained_exp"]) if snap["gained_exp"] else " ")
         put("time", fmt_duration(snap["hunt_seconds"]), "실제로 사냥한 시간")
+        put("meso", f"+{fmt_korean(snap['meso'])}" if snap["meso"] else "+0",
+            f"보유 {fmt_korean(snap['meso_last'])}" if snap["meso_last"] is not None else "인벤토리를 열면 읽어요")
+        put("frag", f"+{snap['sol_erda']}개",
+            f"지금 {snap['frag_last']}개" if snap["frag_last"] is not None else "솔 에르다 창을 찾는 중")
         parts = []
         if snap["pct"] is not None:
             parts.append(f"지금 {snap['pct']:.3f}%")
@@ -1243,22 +1645,121 @@ class App:
         if time.time() - self.hist_shown > 5:
             self.show_history()
 
+    def open_calendar(self):
+        """달력: 날짜마다 얻은 경험치 · 메소 · 조각. 위에는 그 달 합계."""
+        import calendar
+        import datetime
+        if getattr(self, "cal_win", None) is not None and self.cal_win.winfo_exists():
+            self.cal_win.lift()
+            self.cal_win.focus_force()
+            return
+        f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
+        dlg = self.cal_win = ctk.CTkToplevel(self.root, fg_color=C["bg"])
+        dlg.title("사냥 달력")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        today = datetime.date.today()
+        view = {"y": today.year, "m": today.month}
+
+        head = ctk.CTkFrame(dlg, fg_color="transparent")
+        head.pack(fill="x", padx=16, pady=(14, 4))
+        nav = dict(width=32, height=28, corner_radius=14, font=f(14, True), fg_color=C["accent_soft"],
+                   hover_color=C["accent_hover_soft"], text_color=C["accent_text"])
+        ctk.CTkButton(head, text="‹", command=lambda: move(-1), **nav).pack(side="left")
+        title = ctk.CTkLabel(head, text="", font=f(16, True), text_color=C["text"], width=130)
+        title.pack(side="left", padx=6)
+        ctk.CTkButton(head, text="›", command=lambda: move(1), **nav).pack(side="left")
+        total = ctk.CTkLabel(head, text="", font=f(12), text_color=C["sub"])
+        total.pack(side="right")
+
+        grid = ctk.CTkFrame(dlg, fg_color="transparent")
+        grid.pack(padx=12, pady=(4, 14))
+        for i, name in enumerate("월화수목금토일"):
+            ctk.CTkLabel(grid, text=name, font=f(11, True), height=20,
+                         text_color="#E2525C" if i == 6 else ("#5BB8D6" if i == 5 else C["sub"])).grid(row=0, column=i)
+        cells = []
+        for r_ in range(6):
+            for c_ in range(7):
+                box = ctk.CTkFrame(grid, fg_color=C["card"], corner_radius=10, width=104, height=84,
+                                   border_width=1, border_color=C["line"])
+                box.grid(row=r_ + 1, column=c_, padx=3, pady=3)
+                box.pack_propagate(False)
+                day = ctk.CTkLabel(box, text="", font=f(11, True), height=16, anchor="w")
+                day.pack(fill="x", padx=8, pady=(5, 1))
+                lines = [ctk.CTkLabel(box, text="", font=f(10), height=15, anchor="w") for _ in range(3)]
+                for ln in lines:
+                    ln.pack(fill="x", padx=8)
+                cells.append((box, day, lines))
+
+        def record(d):
+            if d == today:
+                return {k: getattr(self.stats, k) for k in HISTORY_KEYS}
+            return self.stats.history.get(d.isoformat())
+
+        def move(step):
+            m = view["m"] + step
+            view["y"], view["m"] = view["y"] + (m - 1) // 12, (m - 1) % 12 + 1
+            draw()
+
+        def draw():
+            y, m = view["y"], view["m"]
+            title.configure(text=f"{y}년 {m}월")
+            weeks = calendar.Calendar(firstweekday=0).monthdatescalendar(y, m)
+            sums = {"gained_pct": 0.0, "meso": 0, "sol_erda": 0, "hunt_seconds": 0.0}
+            for i, (box, day, lines) in enumerate(cells):
+                d = weeks[i // 7][i % 7] if i // 7 < len(weeks) else None
+                if i // 7 >= len(weeks):          # 그 달이 5주면 6번째 줄은 숨김
+                    box.grid_remove()
+                    continue
+                box.grid()
+                if d is None or d.month != m:
+                    box.configure(fg_color="transparent", border_color=C["bg"])
+                    day.configure(text="")
+                    for ln in lines:
+                        ln.configure(text="")
+                    continue
+                rec = record(d) or {}
+                pct, meso, frag = rec.get("gained_pct", 0) or 0, rec.get("meso", 0) or 0, rec.get("sol_erda", 0) or 0
+                for k in sums:
+                    sums[k] += rec.get(k, 0) or 0
+                played = pct or meso or frag or rec.get("hunt_seconds")
+                is_today = d == today
+                box.configure(fg_color=C["accent_soft"] if is_today else C["card"],
+                              border_color=C["accent"] if is_today else C["line"])
+                wd = d.weekday()
+                day.configure(text=f"{d.day}" + ("  오늘" if is_today else ""),
+                              text_color=C["accent_text"] if is_today else
+                              ("#E2525C" if wd == 6 else ("#5BB8D6" if wd == 5 else C["text"])))
+                vals = [(f"경험치 +{pct:.2f}%", "#F5D06B"), (f"메소 {fmt_meso_short(meso)}", C["text"]),
+                        (f"조각 {frag}개", "#B9A2FF")] if played else [("", C["sub"])] * 3
+                for ln, (t, col) in zip(lines, vals):
+                    ln.configure(text=t if played and t else "", text_color=col)
+                if played:
+                    if not meso:
+                        lines[1].configure(text="메소 -", text_color=C["gray"])
+                    if not frag:
+                        lines[2].configure(text="조각 -", text_color=C["gray"])
+            total.configure(text=f"이번 달 합계 · 경험치 +{sums['gained_pct']:.2f}% · 메소 {fmt_meso_short(sums['meso'])}"
+                                 f" · 조각 {sums['sol_erda']}개 · 사냥 {fmt_duration(sums['hunt_seconds'])}")
+
+        draw()
+        dlg.after(50, lambda: (dlg.lift(), dlg.focus_force()))
+
     def show_history(self):
         self.hist_shown = time.time()
-        rows = self.stats.recent(7)
-        top = max([rec["gained_pct"] for _, rec in rows if rec] + [0.001])
         days = "월화수목금토일"
         import datetime
-        for i, ((d, rec), (cells, bar)) in enumerate(zip(rows, self.hist_rows)):
+        for i, ((d, rec), cells) in enumerate(zip(self.stats.recent(7), self.hist_rows)):
             dt = datetime.date.fromisoformat(d)
             name = "오늘" if i == 0 else ("어제" if i == 1 else f"{dt.month}/{dt.day} ({days[dt.weekday()]})")
-            played = rec and (rec["hunt_seconds"] or rec["gained_pct"])
+            played = rec and (rec["hunt_seconds"] or rec["gained_pct"] or rec.get("meso") or rec.get("sol_erda"))
             color = C["text"] if played else C["gray"]
             cells[0].configure(text=name, text_color=C["accent_text"] if i == 0 else color)
             cells[1].configure(text=fmt_duration(rec["hunt_seconds"]) if played else "-", text_color=color)
             cells[2].configure(text=f"+{rec['gained_pct']:.2f}%" if played else "-", text_color=color)
-            bar.set(max(0.03, rec["gained_pct"] / top) if played else 0)
-            bar.configure(progress_color=C["accent"] if played else C["field"])   # 기록 없는 날은 점도 안 보이게
+            meso, frag = (rec.get("meso", 0), rec.get("sol_erda", 0)) if rec else (0, 0)
+            cells[3].configure(text=fmt_meso_short(meso) if meso else "-", text_color=color if meso else C["gray"])
+            cells[4].configure(text=str(frag) if frag else "-", text_color=color if frag else C["gray"])
 
     # ---- 버프 알림 줄
     def build_row(self, parent, f, label, enabled, on_toggle, on_edit, badge=None):
@@ -1278,8 +1779,9 @@ class App:
             sw.select()
         w["sw"] = sw
 
-        icons = ctk.CTkFrame(row, fg_color="transparent")
+        icons = ctk.CTkFrame(row, fg_color="transparent", width=232, height=38)   # 아이콘 수가 바뀌어도 창 폭은 그대로
         icons.grid(row=0, column=1, rowspan=2, sticky="w")
+        icons.pack_propagate(False)
         w["icons"] = []
         if badge:          # 룬 · 사냥 · 부스터: 아이콘 하나 + 이름. badge = 그림 파일 이름 또는 (글자, 색)
             if isinstance(badge, str):
@@ -1292,8 +1794,8 @@ class App:
             w["name"] = ctk.CTkLabel(icons, text=label, font=f(12, True), text_color=C["text"])
             w["name"].pack(side="left", padx=4)
         else:
-            for _ in range(4):
-                lb = ctk.CTkLabel(icons, text="", width=36, height=36, fg_color=C["field"], corner_radius=8)
+            for _ in range(5):
+                lb = ctk.CTkLabel(icons, text="", width=30, height=30, fg_color=C["field"], corner_radius=6)
                 w["icons"].append(lb)
             w["name"] = ctk.CTkLabel(icons, text=label, font=f(10), text_color=C["sub"])
 
@@ -1436,7 +1938,7 @@ class App:
             icon = cv2.imdecode(data, cv2.IMREAD_COLOR)
             icon = cv2.addWeighted(icon, 0.45, np.full_like(icon, 250), 0.55, 0)
         pil = Image.fromarray(cv2.cvtColor(icon, cv2.COLOR_BGR2RGB)).resize((60, 60), Image.NEAREST)
-        return ctk.CTkImage(light_image=pil, size=(34, 34))
+        return ctk.CTkImage(light_image=pil, size=(28, 28))
 
     def on_volume(self, value, save=True):
         v = int(round(float(value)))
@@ -1484,7 +1986,7 @@ class App:
             w = self.potion_rows[kind]
             ps = self.cfg["potion_settings"][kind]
             self.refresh_potion_settings(kind)
-            icons = d["icons"][:4]
+            icons = d["icons"][:5]
             for lb in w["icons"]:
                 lb.pack_forget()
             w["name"].pack_forget()
@@ -1735,6 +2237,8 @@ class App:
             self.set_state("idle", "멈췄어요. 다시 누르면 이어서 지켜볼게요.")
             self.set_exp("idle", "멈춤")
             self.reset_potion_rows()
+            if self.pip is not None:
+                self.pip.update(None)
             self.clear_preview()
         else:
             self.start()
@@ -1750,7 +2254,9 @@ class App:
     def post(self, *args):
         self.root.after(0, lambda: self.running and self.apply(*args))
 
-    def apply(self, rune, exp, preview, stats=None, potion=None):
+    def apply(self, rune, exp, preview, stats=None, potion=None, pip=None):
+        if pip is not None and self.pip is not None:
+            self.pip.update(pip)
         self.set_state(*rune)
         self.set_exp(*exp)
         self.update_main_rows(rune[0], exp[0])
@@ -1783,7 +2289,11 @@ class App:
         potion_cells, last_potion_find = [], 0.0
         pstate = {}                       # 비약 종류별 알림 상태
         boost = {"secs": None, "at": 0.0, "seen": 0.0}   # 부스터: 마지막으로 읽은 초와 그 시각
+        last_map_change = 0.0             # 맵을 옮긴 시각 (룬이 사라진 게 맵 이동 때문인지 구분)
+        cd_icon_seen = None               # 룬 쿨타임 아이콘이 직전에 보였는지 (None = 아직 모름)
+        last_cd_check = 0.0
         last_thumb = 0.0
+        loot = {"meso_at": 0.0, "frag_at": 0.0, "meso": None, "frag": None}   # 메소 · 조각: 마지막으로 읽은 값 (두 번 같아야 믿음)
         try:
             while self.running:
                 cfg = self.cfg
@@ -1801,6 +2311,7 @@ class App:
                     new_map = True
                     map_fp, map_shape = minimap_fingerprint(mm), mm.shape[:2]
                 if new_map:
+                    last_map_change = now
                     map_exp_changes, hunting_map = 0, False
                     exp_ref = None
 
@@ -1826,12 +2337,23 @@ class App:
                             alert(cfg)
                         elif rune_on and absent >= 5:
                             rune_on = False
+                            if now - last_map_change > 8:      # 맵을 옮긴 게 아니라 룬이 사라짐 = 룬을 씀
+                                self.root.after(0, self.mark_rune_used)
                         elif rune_on and cfg["repeat_seconds"] > 0 and now - last_alert >= cfg["repeat_seconds"]:
                             last_alert = now
                             alert(cfg)
                         where = "직접 지정한 미니맵" if cfg.get("manual_region") else how
                         rune = ("rune", f"{where}\n얼른 룬을 풀러 가요!") if rune_on else ("watch", where)
                         preview = (mm, blobs)
+
+                # --- 룬 쿨타임 아이콘: 없던 아이콘이 새로 생기면 방금 룬을 쓴 것 (미니맵을 놓쳤을 때 대비)
+                if cfg["rune_enabled"] and full is not None and full.mean() >= 3 and now - last_cd_check >= 1.0:
+                    last_cd_check = now
+                    seen = find_rune_cooldown(full)
+                    used = cfg.get("rune_used_at")
+                    if seen and cd_icon_seen is False and (used is None or now - used > 60):
+                        self.root.after(0, self.mark_rune_used)
+                    cd_icon_seen = seen
 
                 # --- 사냥(경험치): 기록은 항상, '사냥 확인' 스위치는 멈춤 알림 소리만 켜고 끈다
                 if True:
@@ -1878,6 +2400,18 @@ class App:
                         if reading:
                             self.stats.update(*reading)
                             last_read = now
+                if full is not None and full.mean() >= 3:
+                    # 메소: 인벤토리를 잠깐만 열어도 잡히게 1초마다 / 조각: 3초마다. 같은 값이 두 번 연속이면 반영
+                    for key, reader, upd, every in (("meso", read_meso, self.stats.update_meso, 1.0),
+                                                    ("frag", read_fragments, self.stats.update_frag, 3.0)):
+                        if now - loot[key + "_at"] < every:
+                            continue
+                        loot[key + "_at"] = now
+                        n = reader(full)
+                        if n is not None and n == loot[key]:
+                            upd(n)
+                        loot[key] = n
+                if band is not None or self.stats.meso_last is not None or self.stats.frag_last is not None:
                     stats = self.stats.snapshot()
                 last_loop = now
 
@@ -1923,7 +2457,13 @@ class App:
                     self.root.after(0, lambda im=small: self.update_source_card(im))
                     last_thumb = now
 
-                self.post(rune, exp, preview, stats, potion)
+                used = cfg.get("rune_used_at")
+                cd_left = RUNE_COOLDOWN - (now - used) if used else None
+                cd_on = cd_left is not None and 0 < cd_left and not rune_on
+                pip = {"rune": rune[0], "rune_on": rune_on, "cd_on": cd_on,
+                       "cd_left": cd_left if cd_on else None, "cd_total": RUNE_COOLDOWN,
+                       "booster": potion.get("booster"), "booster_before": cfg["potion_settings"]["booster"]["before"]}
+                self.post(rune, exp, preview, stats, potion, pip)
                 time.sleep(cfg["interval"] if full is not None else 0.8)
         finally:
             grabber.close()
@@ -1942,6 +2482,29 @@ class App:
             return False, None
         return True, max(0, round(boost["secs"] - (now - boost["at"])))
 
+    def mark_rune_used(self, at=None):
+        """룬을 썼다: 지금부터 15분 세기. at=False 면 세기 취소."""
+        self.cfg["rune_used_at"] = None if at is False else (at or time.time())
+        save_config(self.cfg)
+
+    # ---- PIP: 게임 위에 떠 있는 작은 창
+    def refresh_pip_btn(self):
+        on = self.pip is not None
+        self.pip_btn.configure(fg_color=C["accent"] if on else C["accent_soft"],
+                               hover_color=C["accent_hover"] if on else C["accent_hover_soft"],
+                               text_color="#FFFFFF" if on else C["accent_text"])
+
+    def toggle_pip(self, on=None):
+        on = (self.pip is None) if on is None else on
+        if on and self.pip is None:
+            self.pip = PipWindow(self)
+        elif not on and self.pip is not None:
+            self.pip.destroy()
+            self.pip = None
+        self.cfg["pip_enabled"] = on
+        save_config(self.cfg)
+        self.refresh_pip_btn()
+
     # ---- 트레이: 창을 닫아도 계속 감시하고 소리를 낸다
     def start_tray(self):
         if pystray is None:
@@ -1952,6 +2515,7 @@ class App:
             img = Image.new("RGB", (64, 64), C["accent"])
         menu = pystray.Menu(
             pystray.MenuItem("열기", lambda: self.root.after(0, self.show_window), default=True),
+            pystray.MenuItem("PIP 창 켜기/끄기", lambda: self.root.after(0, self.toggle_pip)),
             pystray.MenuItem("끝내기", lambda: self.root.after(0, self.on_close)))
         self.tray = pystray.Icon("RuneAlert", img, "룬 알리미", menu)
         self.tray.run_detached()

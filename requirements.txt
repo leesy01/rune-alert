@@ -6,3 +6,9 @@ customtkinter
 windows-capture
 soundfile
 pystray
+winrt-runtime
+winrt-Windows.Foundation
+winrt-Windows.Globalization
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Media.Ocr
+winrt-Windows.Storage.Streams
