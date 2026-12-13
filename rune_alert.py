@@ -720,15 +720,16 @@ _load_potions()
 BUFF_DIGITS = _load_buff_digits()
 
 
-def find_potions(full):
-    """버프창(화면 오른쪽 위)에서 비약 아이콘 위치 [(종류, x, y)]. 아이콘은 30x30, 위/왼쪽에 어두운 칸 테두리가 있다."""
+def find_potions(full, only=None):
+    """버프창(화면 오른쪽 위)에서 비약 아이콘 위치 [(종류, x, y)]. 아이콘은 30x30, 위/왼쪽에 어두운 칸 테두리가 있다.
+    only: 찾을 종류들 (알림을 끈 줄의 아이콘은 안 찾는다). None 이면 전부."""
     H, W = full.shape[:2]
     y0, x0 = 0, W // 2
     area = full[y0:int(H * 0.45), x0:]
     feats = _hue_sat(area)
     found = []
     for kind, p in POTIONS.items():
-        if p.get("tmpl") is None:
+        if p.get("tmpl") is None or (only is not None and kind not in only):
             continue
         if p.get("shape"):
             res, dx = np.nan_to_num(cv2.matchTemplate(area, p["tmpl"], cv2.TM_CCOEFF_NORMED)), 11
@@ -2646,12 +2647,15 @@ class App:
                 # --- 비약·부스터: 버프창에서 아이콘을 찾고, 노란 시간 글자가 설정한 시점 이하가 되면 알림
                 potion = {}
                 if full is not None and full.mean() >= 3 and now - last_potion_find > 2.0:
-                    potion_cells, last_potion_find = find_potions(ui), now
+                    on_kinds = {k for row, (_, ks) in BUFF_ROWS.items()
+                                if row != "booster" and cfg["potion_settings"][row]["enabled"] for k in ks}
+                    potion_cells = find_potions(ui, on_kinds) if on_kinds else []   # 꺼진 줄은 확인 안 함
+                    last_potion_find = now
                 for kind, (_, kinds) in BUFF_ROWS.items():
                     ps = cfg["potion_settings"][kind]
                     st = pstate.setdefault(kind, {"low": 0, "alerted": False, "last": 0.0, "low_seen": 0.0})
                     cells = sorted(((x, y) for k, x, y in potion_cells if k in kinds), key=lambda c: (c[1], c[0])) \
-                        if full is not None else []
+                        if full is not None and ps["enabled"] else []      # 끄면 아이콘 · 남은 시간도 안 읽음
                     icons, secs_list = [], []
                     for x, y in cells:
                         icons.append(ui[y:y + 30, x:x + 30].copy())
