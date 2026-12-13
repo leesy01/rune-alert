@@ -1,6 +1,12 @@
 알림 소리
 
-voice.wav  - Windows 내장 한국어 음성(Microsoft Heami)으로 만든 "룬이 생성되었습니다"
-chime.wav  - 비약·부스터 알림 "띠링 띠링"
+voice.wav        - "룬이 나타났어요!" MeloTTS 한국어 모델(MIT License, https://github.com/myshell-ai/MeloTTS)로 만든 목소리
+voice_robot.wav  - Windows 내장 한국어 음성(Microsoft Heami)으로 만든 "룬이 생성되었습니다" (예전 기본 소리)
+marimba.wav, bell.wav, sparkle.wav, dingdong.wav
+                 - 룬 알리미에서 직접 합성한 멜로디 (마림바 · 맑은 종 · 반짝 · 딩동)
+chime.wav        - 비약·부스터 알림 "띠링 띠링"
+
+../voices/buff_potion.wav, buff_booster.wav, buff_janus.wav, exp_stop.wav
+                 - "비약이 곧 끝나요!" · "부스터 다시 쓰세요!" · "야누스가 꺼질 것 같아요!" · "경험치가 오르지 않고 있어요!" (MeloTTS 한국어, MIT License)
 
 ※ 이 폴더에 다른 .wav 파일을 넣으면 룬 알림 설정의 '알림 소리' 목록에 자동으로 나타납니다.

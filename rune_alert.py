@@ -61,7 +61,7 @@ APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶�
 DATA_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
 CONFIG_PATH = DATA_DIR / "config.json"
 SOUNDS_DIR = APP_DIR / "sounds"     # 여기에 .wav 를 넣으면 알림 소리 목록에 나타난다
-EXP_VOICE = APP_DIR / "voices" / "exp_stop.wav"   # "경험치가 오르지 않고 있어요"
+EXP_VOICE = APP_DIR / "voices" / "exp_stop.wav"   # "경험치가 오르지 않고 있어요!" (MeloTTS 목소리)
 DEFAULT_EXE = "maplestory.exe"
 
 DEFAULT_CONFIG = {
@@ -80,15 +80,17 @@ DEFAULT_CONFIG = {
     "exp_idle_seconds": 30,     # 이 시간 동안 경험치가 안 오르면 알림
     "potion_enabled": True,     # (예전 설정, 지금은 potion_settings 사용)
     "potion_settings": {        # 비약별 알림: 켜짐, 몇 초 전에 알릴지, 반복 간격(0 = 안 함)
-        "all": {"enabled": True, "before": 10, "repeat": 0},     # 초록·노랑 비약 + 유니온 버프 함께
-        "booster": {"enabled": True, "before": 10, "repeat": 0},  # 부스터 (100초 동안 몹이 더 나옴)
+        # sound: 'voice' = 그 줄 목소리, 아니면 sounds 폴더의 소리 이름 (chime, marimba …)
+        "all": {"enabled": True, "before": 10, "repeat": 0, "sound": "voice"},     # 초록·노랑 비약 + 유니온 버프 함께
+        "booster": {"enabled": True, "before": 10, "repeat": 0, "sound": "voice"},  # 부스터 (100초 동안 몹이 더 나옴)
+        "extra": {"enabled": True, "before": 10, "repeat": 0, "sound": "voice"},    # 야누스 (보라 동그라미 아이콘)
     },
     "auto_start": True,         # 앱을 켜면 바로 감시 시작
     "volume": 80,               # 모든 알림 소리 크기 (0~100, 80 = 원래 크기)
     "capture_mode": "wgc",      # wgc = 기본 공유(창 직접), screen = 호환 공유(화면 그대로)
     "remember_source": False,   # 이 설정 기억하기
     "use_voice": False,
-    "voice_text": "룬이 생성되었습니다",
+    "voice_text": "룬이 나타났어요",
     "pip_enabled": False,       # 작은 창(PIP)으로 룬까지 남은 시간 · 부스터 보기
     "pip_pos": None,            # PIP 창 위치 [x, y]
     "rune_used_at": None,       # 마지막으로 룬을 쓴 시각 (앱을 다시 켜도 15분 세기를 이어 간다)
@@ -119,9 +121,14 @@ def save_config(cfg):
 
 # ---------------------------------------------------------------- 알림 소리
 
-SOUND_NAMES = {             # sounds 폴더의 파일 → 목록에 보일 이름
-    "voice": "목소리 (룬이 생성되었습니다)",
+SOUND_NAMES = {             # sounds 폴더의 파일 → 목록에 보일 이름 (이 순서대로 보인다)
+    "voice": "목소리 (룬이 나타났어요!)",
+    "marimba": "마림바 (도미솔도)",
+    "bell": "맑은 종",
+    "sparkle": "반짝",
+    "dingdong": "딩동",
     "chime": "띠링 띠링",
+    "voice_robot": "기계 목소리 (룬이 생성되었습니다)",
 }
 
 
@@ -651,10 +658,13 @@ POTIONS = {   # 버프창 아이콘 윗부분(병목)으로 찾는다. 시간이
     # 유니온 버프는 색이 비슷한 아이콘이 많아 색조 대신 윗부분 모양으로 찾는다 (왼쪽 위 시계 표시 자리는 뺌)
     "union_y": {"name": "유니온", "label": "유니온 버프 (노랑)", "icon": "union_yellow.png", "thr": 0.85, "shape": True},
     "union_g": {"name": "유니온", "label": "유니온 버프 (초록)", "icon": "union_green.png", "thr": 0.85, "shape": True},
+    # 야누스: 보라 테두리의 어두운 동그라미 버프
+    "extra": {"name": "야누스", "label": "야누스", "icon": "buff_extra.png", "thr": 0.9, "shape": True},
 }
 BUFF_ROWS = {   # 버프 알림 줄 → (이름, 그 줄이 보는 아이콘 종류)
     "all": ("비약 · 유니온 버프", ["green", "yellow", "union_y", "union_g"]),
     "booster": ("부스터", []),          # 아이콘이 아니라 화면 가운데 위 '남은시간' 상자를 읽는다
+    "extra": ("야누스", ["extra"]),
 }
 RUNE_COOLDOWN = 15 * 60     # 룬을 쓰면 15분 동안은 새 룬이 안 뜬다
 HUNT_GAP_SECONDS = 60       # 경험치가 이만큼 안에 다시 오르면 그 사이도 사냥한 시간
@@ -726,15 +736,24 @@ def find_potions(full):
             res, dx = np.nan_to_num(cv2.matchTemplate(feats, p["tmpl"], cv2.TM_CCORR_NORMED, mask=p["mask"])), 0
         while True:
             y, x = np.unravel_index(res.argmax(), res.shape)
-            if res[y, x] < p["thr"]:
+            score = res[y, x]
+            if score < p["thr"]:
                 break
             res[max(0, y - 14):y + 14, max(0, x - 14):x + 14] = -1
             ay, ax = y + y0, x + x0 - dx
             if ay < 1 or ax < 1 or ay + 30 > H or ax + 30 > W:
                 continue
+            if p["mask"] is not None:      # 색으로 찾는 비약: 회색 아이콘이 색조만 비슷해 잡히는 것 제외 (진짜는 40% 이상이 진한 색)
+                m = p["mask"][..., 0] > 0
+                sat = cv2.cvtColor(full[ay:ay + 9, ax:ax + 30], cv2.COLOR_BGR2HSV)[..., 1] > 110
+                if (sat & m).sum() < 0.25 * m.sum():
+                    continue
             # 버프 칸이 맞는지: 칸 테두리가 있고, 바로 옆(32px)에도 버프 칸이 이어져 있어야 한다
             # (게임 화면의 노란 글씨 · 배경의 초록 불빛 제외)
-            if _buff_slot(full, ax, ay) and (_buff_slot(full, ax - 32, ay, True) or _buff_slot(full, ax + 32, ay, True)):
+            # 모양으로 찾는 아이콘이 거의 똑같이(0.95 이상) 맞으면 칸 확인은 건너뛴다
+            # (맨 윗줄 아이콘은 위로 데미지 숫자가 지나가면 위 테두리가 밝아져서)
+            sure = p.get("shape") and float(score) >= 0.95
+            if sure or (_buff_slot(full, ax, ay) and (_buff_slot(full, ax - 32, ay, True) or _buff_slot(full, ax + 32, ay, True))):
                 found.append((kind, int(ax), int(ay)))
     return found
 
@@ -748,7 +767,7 @@ def _buff_slot(full, ax, ay, loose=False):
     top_line = full[ay - 1, ax:ax + 30].astype(int).mean()
     left_line = min(full[ay:ay + 30, ax - 1].astype(int).mean(), full[ay:ay + 30, ax - 2].astype(int).mean())
     inside = full[ay + 3:ay + 27, ax + 3:ax + 27].max(axis=2).mean()
-    return top_line < 45 and (loose or left_line < 45) and inside > 90
+    return top_line < 60 and (loose or left_line < 45) and inside > 90     # 맨 윗줄 칸은 위 테두리가 조금 밝다 (45~46)
 
 
 def _buff_digit_mask(icon, dark_v=45, ring_ratio=0.55):
@@ -817,9 +836,10 @@ def read_buff_seconds(icon):
         m = _buff_digit_mask(icon)
         text = ""
         for i, j in _col_spans(m):
-            g = m[6:24, i:j]
-            best = min((_glyph_dist(g, v), ch) for ch, vs in BUFF_DIGITS.items() for v in vs)
-            text += best[1] if best[0] <= max(4, int(g.sum() * 0.15)) else "?"
+            # 아이콘마다 숫자 높이가 1px 씩 다를 수 있어서 위아래로 한 칸씩 옮겨 보며 맞춘다
+            best = min((_glyph_dist(m[6 + d:24 + d, i:j], v), ch)
+                       for d in (0, 1, -1) for ch, vs in BUFF_DIGITS.items() for v in vs)
+            text += best[1] if best[0] <= max(4, int(m[:, i:j].sum() * 0.15)) else "?"
     mm = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
     if mm:
         return int(mm.group(1)) * 60 + int(mm.group(2))
@@ -1115,8 +1135,28 @@ def fmt_meso_short(n):
     return f"{n:,}"
 
 
-def alert_potion(kind=None):
-    play_sound(POTION_SOUND)
+BUFF_ROW_VOICES = {   # 버프 알림 줄마다의 목소리 (부드러운 목소리, MeloTTS 로 만듦)
+    "all": ("비약이 곧 끝나요!", APP_DIR / "voices" / "buff_potion.wav"),
+    "booster": ("부스터 다시 쓰세요!", APP_DIR / "voices" / "buff_booster.wav"),
+    "extra": ("야누스가 꺼질 것 같아요!", APP_DIR / "voices" / "buff_janus.wav"),
+}
+
+
+def buff_sound_items(kind):
+    """버프 알림 줄에서 고를 수 있는 소리 [(키, 보일 이름, 파일)]: 그 줄 목소리 + 멜로디들 (룬 목소리는 뺌)."""
+    items = []
+    if kind in BUFF_ROW_VOICES:
+        text, path = BUFF_ROW_VOICES[kind]
+        items.append(("voice", f"목소리 ({text})", path))
+    items += [(path.stem, name, path) for name, path in list_sounds()
+              if path.stem not in ("voice", "voice_robot")]
+    return items
+
+
+def alert_potion(kind=None, sound=None):
+    """버프 알림 소리. sound: 'voice'(그 줄 목소리) 또는 sounds 폴더 파일 이름. 없으면 띠링 띠링."""
+    path = next((p for k, _, p in buff_sound_items(kind) if k == sound), None) if kind else None
+    play_sound(path if path is not None and Path(path).exists() else POTION_SOUND)
 
 
 # ---------------------------------------------------------------- 화면 받아오기
@@ -1555,10 +1595,15 @@ class App:
         head.pack(fill="x", padx=20, pady=(16, 6))
         body = ctk.CTkFrame(self.root, fg_color="transparent")
         body.pack(fill="both", padx=12, pady=(0, 10))
-        self.left = ctk.CTkFrame(body, fg_color="transparent", width=380)
-        self.left.grid(row=0, column=0, sticky="n")
-        self.right = ctk.CTkFrame(body, fg_color="transparent", width=380)
-        self.right.grid(row=0, column=1, sticky="n")
+        # 위: 감시할 화면 · 상태 | 오늘 사냥 기록 | 최근 7일 (세 칸), 아래: 알림 (전체 폭)
+        for col in range(3):
+            body.grid_columnconfigure(col, minsize=392)
+        self.left = ctk.CTkFrame(body, fg_color="transparent", width=392)
+        self.left.grid(row=0, column=0, sticky="new")
+        self.mid = ctk.CTkFrame(body, fg_color="transparent", width=392)
+        self.mid.grid(row=0, column=1, sticky="new")
+        self.right = ctk.CTkFrame(body, fg_color="transparent", width=392)
+        self.right.grid(row=0, column=2, sticky="new")
         try:
             logo = Image.open(ASSETS / "icon_rune.png").convert("RGBA")
             ctk.CTkLabel(head, text="", image=ctk.CTkImage(light_image=logo.resize((128, 128), Image.NEAREST), dark_image=logo.resize((128, 128), Image.NEAREST), size=(44, 44))
@@ -1643,7 +1688,7 @@ class App:
         self.exp_label.pack(side="left", fill="x")
 
         # --- 사냥 기록
-        card = self.card(self.right)
+        card = self.card(self.mid)
         hrow = ctk.CTkFrame(card, fg_color="transparent")
         hrow.pack(fill="x", padx=14, pady=(10, 2))
         self.record_title = ctk.CTkLabel(hrow, text="오늘 사냥 기록", font=f(12, True), text_color=C["text"])
@@ -1660,12 +1705,12 @@ class App:
         for i, (key, name) in enumerate([("gain", "얻은 경험치"), ("time", "사냥 시간"),
                                          ("meso", "얻은 메소"), ("frag", "솔 에르다 조각")]):
             cell = ctk.CTkFrame(grid, fg_color=C["field"], corner_radius=10)
-            cell.grid(row=i // 2, column=i % 2, sticky="ew", padx=3, pady=3)
-            ctk.CTkLabel(cell, text=name, font=f(10), text_color=C["sub"]).pack(anchor="w", padx=10, pady=(5, 0))
-            val = ctk.CTkLabel(cell, text="-", font=f(13, True), text_color=C["text"], height=18)
-            val.pack(anchor="w", padx=10)
-            sub = ctk.CTkLabel(cell, text=" ", font=f(10), text_color=C["sub"], height=14)
-            sub.pack(anchor="w", padx=10, pady=(0, 5))
+            cell.grid(row=i // 2, column=i % 2, sticky="ew", padx=4, pady=4)
+            ctk.CTkLabel(cell, text=name, font=f(11), text_color=C["sub"]).pack(anchor="w", padx=12, pady=(10, 0))
+            val = ctk.CTkLabel(cell, text="-", font=f(19, True), text_color=C["text"], height=28)
+            val.pack(anchor="w", padx=12, pady=(2, 0))
+            sub = ctk.CTkLabel(cell, text=" ", font=f(11), text_color=C["sub"], height=16)
+            sub.pack(anchor="w", padx=12, pady=(0, 12))
             self.stat_values[key] = (val, sub)
 
         # --- 최근 7일 (표만)
@@ -1673,13 +1718,13 @@ class App:
         ctk.CTkLabel(card, text="최근 7일", font=f(12, True), text_color=C["text"]).pack(anchor="w", padx=14, pady=(10, 4))
         tbl = ctk.CTkFrame(card, fg_color="transparent")
         tbl.pack(fill="x", padx=14, pady=(0, 10))
-        for col, w in enumerate((80, 74, 62, 70, 40)):
+        for col, w in enumerate((82, 82, 66, 68, 40)):
             tbl.grid_columnconfigure(col, minsize=w)
         for col, name in enumerate(("날짜", "사냥 시간", "경험치", "메소", "조각")):
-            ctk.CTkLabel(tbl, text=name, font=f(10), text_color=C["sub"], height=16).grid(row=0, column=col, sticky="w")
+            ctk.CTkLabel(tbl, text=name, font=f(11), text_color=C["sub"], height=20).grid(row=0, column=col, sticky="w")
         self.hist_rows = []
         for r_ in range(7):
-            cells = [ctk.CTkLabel(tbl, text="", font=f(11, r_ == 0), text_color=C["text"], height=22, anchor="w")
+            cells = [ctk.CTkLabel(tbl, text="", font=f(12, r_ == 0), text_color=C["text"], height=27, anchor="w")
                      for _ in range(5)]
             for col, c in enumerate(cells):
                 c.grid(row=r_ + 1, column=col, sticky="w")
@@ -1698,7 +1743,7 @@ class App:
         self.sound_items = list_sounds()
 
         # --- 아래쪽 작은 메뉴
-        foot = ctk.CTkFrame(self.right, fg_color="transparent")
+        foot = ctk.CTkFrame(self.left, fg_color="transparent")
         foot.pack(fill="x", padx=8, pady=(2, 0))
         small = dict(height=22, fg_color="transparent", hover_color=C["accent_soft"],
                      text_color=C["sub"], font=f(11), corner_radius=8)
@@ -1712,10 +1757,10 @@ class App:
         bottom.pack(fill="x", padx=12, pady=(0, 12))
         bcard = self.card(bottom)
         bh = ctk.CTkFrame(bcard, fg_color="transparent")
-        bh.pack(fill="x", padx=14, pady=(10, 2))
-        ctk.CTkLabel(bh, text="알림", font=f(12, True), text_color=C["text"]).pack(side="left")
-        ctk.CTkLabel(bh, text="룬 · 사냥 · 비약 · 부스터 · 유니온 버프를 지켜보고 알려줘요", font=f(10),
-                     text_color=C["sub"]).pack(side="left", padx=8)
+        bh.pack(fill="x", padx=16, pady=(12, 4))
+        ctk.CTkLabel(bh, text="알림", font=f(16, True), text_color=C["text"]).pack(side="left")
+        ctk.CTkLabel(bh, text="룬 · 사냥 · 비약 · 유니온 · 부스터 · 야누스를 지켜보고 알려줘요", font=f(12),
+                     text_color=C["sub"]).pack(side="left", padx=10)
         self.main_rows = {
             "rune": self.build_row(bcard, f, "룬", self.cfg["rune_enabled"],
                                    lambda: self.toggle_main("rune"), self.edit_rune, badge="icon_rune.png"),
@@ -1932,51 +1977,51 @@ class App:
     def build_row(self, parent, f, label, enabled, on_toggle, on_edit, badge=None):
         """알림 한 줄: 켜기 스위치 | 아이콘·이름 | 알림 시점 | 알림까지 | 반복 | 상태 | ›"""
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=10, pady=6)
-        for col, w in enumerate((92, 232, 116, 96, 100, 128, 30)):
+        row.pack(fill="x", padx=12, pady=7)
+        for col, w in enumerate((108, 410, 150, 130, 140, 168, 40)):
             row.grid_columnconfigure(col, minsize=w)
         w = {}
 
         sw = ctk.CTkSwitch(row, text="", width=46, progress_color=C["accent"], button_color="#FFFFFF",
                            button_hover_color="#FFFFFF", command=on_toggle)
         sw.grid(row=0, column=0, rowspan=2, sticky="w", padx=(4, 0))
-        w["sw_text"] = ctk.CTkLabel(row, text="", font=f(12, True), text_color=C["text"])
+        w["sw_text"] = ctk.CTkLabel(row, text="", font=f(14, True), text_color=C["text"])
         w["sw_text"].grid(row=0, column=0, rowspan=2, sticky="w", padx=(52, 0))
         if enabled:
             sw.select()
         w["sw"] = sw
 
-        icons = ctk.CTkFrame(row, fg_color="transparent", width=232, height=38)   # 아이콘 수가 바뀌어도 창 폭은 그대로
+        icons = ctk.CTkFrame(row, fg_color="transparent", width=410, height=46)   # 아이콘 수가 바뀌어도 창 폭은 그대로
         icons.grid(row=0, column=1, rowspan=2, sticky="w")
         icons.pack_propagate(False)
         w["icons"] = []
         if badge:          # 룬 · 사냥 · 부스터: 아이콘 하나 + 이름. badge = 그림 파일 이름 또는 (글자, 색)
             if isinstance(badge, str):
                 pil = Image.open(ASSETS / badge).convert("RGBA")
-                ctk.CTkLabel(icons, text="", width=36, height=36, fg_color=C["field"], corner_radius=8,
-                             image=ctk.CTkImage(light_image=pil, size=(30, 30))).pack(side="left", padx=(0, 4))
+                ctk.CTkLabel(icons, text="", width=44, height=44, fg_color=C["field"], corner_radius=10,
+                             image=ctk.CTkImage(light_image=pil, size=(36, 36))).pack(side="left", padx=(0, 6))
             else:
-                ctk.CTkLabel(icons, text=badge[0], width=36, height=36, fg_color=C["field"], corner_radius=8,
-                             font=f(15 if len(badge[0]) == 1 else 10, True), text_color=badge[1]).pack(side="left", padx=(0, 4))
-            w["name"] = ctk.CTkLabel(icons, text=label, font=f(12, True), text_color=C["text"])
+                ctk.CTkLabel(icons, text=badge[0], width=44, height=44, fg_color=C["field"], corner_radius=10,
+                             font=f(18 if len(badge[0]) == 1 else 12, True), text_color=badge[1]).pack(side="left", padx=(0, 6))
+            w["name"] = ctk.CTkLabel(icons, text=label, font=f(15, True), text_color=C["text"])
             w["name"].pack(side="left", padx=4)
         else:
             for _ in range(5):
-                lb = ctk.CTkLabel(icons, text="", width=30, height=30, fg_color=C["field"], corner_radius=6)
+                lb = ctk.CTkLabel(icons, text="", width=40, height=40, fg_color=C["field"], corner_radius=8)
                 w["icons"].append(lb)
-            w["name"] = ctk.CTkLabel(icons, text=label, font=f(10), text_color=C["sub"])
+            w["name"] = ctk.CTkLabel(icons, text=label, font=f(15, True), text_color=C["text"])
 
         def head(col, text):
-            ctk.CTkLabel(row, text=text, font=f(10), text_color=C["sub"], height=14).grid(
+            ctk.CTkLabel(row, text=text, font=f(11), text_color=C["sub"], height=16).grid(
                 row=0, column=col, sticky="sw")
 
         def value(col, cmd=None):
             if cmd:
-                b = ctk.CTkButton(row, text="", font=f(13, True), text_color=C["text"], fg_color="transparent",
-                                  hover_color=C["accent_soft"], height=22, width=10, anchor="w", command=cmd)
+                b = ctk.CTkButton(row, text="", font=f(16, True), text_color=C["text"], fg_color="transparent",
+                                  hover_color=C["accent_soft"], height=26, width=10, anchor="w", command=cmd)
                 b.grid(row=1, column=col, sticky="nw", padx=(0, 0))
                 return b
-            lb = ctk.CTkLabel(row, text="", font=f(13, True), text_color=C["text"], height=22, anchor="w")
+            lb = ctk.CTkLabel(row, text="", font=f(16, True), text_color=C["text"], height=26, anchor="w")
             lb.grid(row=1, column=col, sticky="nw")
             return lb
 
@@ -1986,9 +2031,9 @@ class App:
         w["until"] = value(3)
         head(4, "반복")
         w["repeat"] = value(4, on_edit)
-        w["status"] = ctk.CTkLabel(row, text="", font=f(12, True), text_color=C["mint"], anchor="w")
+        w["status"] = ctk.CTkLabel(row, text="", font=f(15, True), text_color=C["mint"], anchor="w")
         w["status"].grid(row=0, column=5, rowspan=2, sticky="w")
-        ctk.CTkButton(row, text="›", width=28, height=28, corner_radius=14, font=f(16, True),
+        ctk.CTkButton(row, text="›", width=34, height=34, corner_radius=17, font=f(20, True),
                       fg_color="transparent", hover_color=C["accent_soft"], text_color=C["sub"],
                       command=on_edit).grid(row=0, column=6, rowspan=2)
         return w
@@ -2105,7 +2150,7 @@ class App:
             icon = cv2.imdecode(data, cv2.IMREAD_COLOR)
             icon = cv2.addWeighted(icon, 0.45, np.full_like(icon, 250), 0.55, 0)
         pil = Image.fromarray(cv2.cvtColor(icon, cv2.COLOR_BGR2RGB)).resize((60, 60), Image.NEAREST)
-        return ctk.CTkImage(light_image=pil, size=(28, 28))
+        return ctk.CTkImage(light_image=pil, size=(38, 38))
 
     def on_volume(self, value, save=True):
         v = int(round(float(value)))
@@ -2121,7 +2166,7 @@ class App:
         w = self.potion_rows[row_kind]
         for lb, k in zip(w["icons"], BUFF_ROWS[row_kind][1]):
             lb.configure(image=self.potion_icon_image(k))
-            lb.pack(side="left", padx=(0, 4))
+            lb.pack(side="left", padx=(0, 6))
         w["name"].pack(side="left", padx=4)
 
     def toggle_potion(self, kind):
@@ -2160,7 +2205,7 @@ class App:
             if icons:
                 for lb, ic in zip(w["icons"], icons):
                     lb.configure(image=self.potion_icon_image(kind, ic))
-                    lb.pack(side="left", padx=(0, 4))
+                    lb.pack(side="left", padx=(0, 6))
             else:
                 self.default_potion_icons(kind)
             secs = d["secs"]
@@ -2187,6 +2232,21 @@ class App:
                    unselected_hover_color=C["accent_soft"], fg_color=C["field"], text_color=C["text"])
         ctk.CTkLabel(dlg, text=f"{label} 알림 설정", font=f(15, True),
                      text_color=C["text"]).pack(anchor="w", padx=20, pady=(18, 10))
+        sounds = buff_sound_items(kind)
+
+        def pick_sound(name):
+            ps["sound"] = next(k for k, n, _ in sounds if n == name)
+            save_config(self.cfg)
+            alert_potion(kind, ps["sound"])          # 고르면 바로 들려주기
+        ctk.CTkLabel(dlg, text="알림 소리", font=f(11), text_color=C["sub"]).pack(anchor="w", padx=20)
+        sm = ctk.CTkOptionMenu(
+            dlg, values=[n for _, n, _ in sounds], width=260, height=30, corner_radius=10, font=f(12),
+            dropdown_font=f(12), fg_color=C["field"], button_color=C["accent"],
+            button_hover_color=C["accent_hover"], text_color=C["text"],
+            dropdown_fg_color=C["card"], dropdown_hover_color=C["accent_soft"],
+            dropdown_text_color=C["text"], dynamic_resizing=False, command=pick_sound)
+        sm.set(next((n for k, n, _ in sounds if k == ps.get("sound")), sounds[0][1]))
+        sm.pack(anchor="w", padx=20, pady=(4, 12))
         before_opts = {"5초 전": 5, "10초 전": 10, "20초 전": 20, "30초 전": 30, "1분 전": 60}
         repeat_opts = {"사용 안 함": 0, "3초마다": 3, "5초마다": 5, "10초마다": 10}
 
@@ -2210,7 +2270,7 @@ class App:
         bar.pack(fill="x", padx=20, pady=(0, 16))
         ctk.CTkButton(bar, text="▶ 소리 듣기", width=90, height=32, corner_radius=16, font=f(12),
                       fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                      command=lambda: alert_potion(kind)).pack(side="left")
+                      command=lambda: alert_potion(kind, ps.get("sound"))).pack(side="left")
         ctk.CTkButton(bar, text="닫기", width=70, height=32, corner_radius=16, font=f(12, True),
                       fg_color=C["accent"], hover_color=C["accent_hover"], command=dlg.destroy).pack(side="right")
         dlg.after(50, lambda: (dlg.lift(), dlg.focus_force(), dlg.grab_set()))
@@ -2613,10 +2673,10 @@ class App:
                             status = "alert"
                             if st["low"] >= 2 and not st["alerted"]:
                                 st["alerted"], st["last"] = True, now
-                                alert_potion()
+                                alert_potion(kind, ps.get("sound"))
                             elif st["alerted"] and ps["repeat"] and now - st["last"] >= ps["repeat"]:
                                 st["last"] = now
-                                alert_potion()
+                                alert_potion(kind, ps.get("sound"))
                         else:
                             st["low"] = 0
                     if st["alerted"] and now - st["low_seen"] > 5:     # 끝났거나 새로 씀
