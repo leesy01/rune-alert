@@ -60,7 +60,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.1"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.2"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -643,6 +643,19 @@ class HuntStats:
                 "hunt_seconds": self.hunt_seconds, "sol_erda": self.sol_erda, "frag_last": self.frag_last}
 
 
+def set_w(widget, **kw):
+    """위젯 설정이 지난번과 같으면 건너뛴다 (customtkinter 는 같은 값이어도 매번 다시 그려서 느림)."""
+    if getattr(widget, "_last_kw", None) == kw:
+        return
+    widget.configure(**kw)
+    widget._last_kw = kw
+
+
+def is_bright(img):
+    """화면이 까맣지 않은지 (맵 이동 중이면 까맣다). 4픽셀마다 하나만 봐도 충분하다."""
+    return img is not None and float(img[::4, ::4].mean()) >= 3
+
+
 def fmt_korean(n):
     """513억 2,000만 처럼 큰 수를 한국식으로."""
     n = int(n)
@@ -892,6 +905,9 @@ SEVEN_SEG = {(1, 1, 1, 0, 1, 1, 1): 0, (0, 0, 1, 0, 0, 1, 0): 1, (1, 0, 1, 1, 1,
 SEG_POINTS = ((9, 1), (1, 6), (15, 6), (9, 12), (1, 19), (15, 19), (9, 25))     # 위, 왼위, 오른위, 가운데, 왼아래, 오른아래, 아래
 
 
+_BOOSTER_SEEN = {"at": None, "full_search": 0.0}    # 마지막으로 찾은 상자 자리 · 전체 검색 시각
+
+
 def find_booster(full):
     """부스터 상자가 있으면 (True, 남은 초 또는 None=가려져 못 읽음), 없으면 (False, None)."""
     if BOOSTER_LABEL is None or full is None:
@@ -901,10 +917,28 @@ def find_booster(full):
     area = full[y0:int(H * 0.35), x0:W - W // 4]
     if area.shape[0] < 60 or area.shape[1] < 220:
         return False, None
-    res = cv2.matchTemplate(area, BOOSTER_LABEL, cv2.TM_CCOEFF_NORMED)
-    _, v, _, (x, y) = cv2.minMaxLoc(res)
-    if v < 0.8:
-        return False, None
+    seen, found = _BOOSTER_SEEN, None
+    th, tw = BOOSTER_LABEL.shape[:2]
+    if seen["at"] is not None:                      # 상자는 거의 같은 자리에 뜨니 그 근처만 먼저
+        px, py = seen["at"]
+        ax, ay = max(0, px - 8), max(0, py - 8)
+        near = area[ay:py + th + 8, ax:px + tw + 8]
+        if near.shape[0] >= th and near.shape[1] >= tw:
+            _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(near, BOOSTER_LABEL, cv2.TM_CCOEFF_NORMED))
+            if v >= 0.8:
+                found = (x + ax, y + ay)
+    if found is None:
+        now = time.time()
+        if now - seen["full_search"] < 1.0:         # 없을 때 화면 전체 검색은 1초에 한 번
+            return False, None
+        seen["full_search"] = now
+        _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(area, BOOSTER_LABEL, cv2.TM_CCOEFF_NORMED))
+        if v < 0.8:
+            seen["at"] = None
+            return False, None
+        found = (x, y)
+    seen["at"] = found
+    x, y = found
     digits = area[y + 12:y + 42, x + 82:x + 120]          # 정수 두 칸 (십의 자리, 일의 자리)
     if digits.shape[:2] != (30, 38):
         return True, None
@@ -1020,6 +1054,9 @@ def _col_spans(mask):
     return out
 
 
+_SOL_SEEN = {}      # {화면 크기: (찾은 표시 번호, x, y)} — 마지막으로 찾은 솔 에르다 창 자리
+
+
 def read_fragments(full, ui=None, s=1.0):
     """솔 에르다 창 오른쪽의 조각 개수. 창이 없거나 못 읽으면 None.
     글자 인식이 짧은 숫자('21')는 잘 못 읽어서, 같은 글꼴인 왼쪽 게이지의 '/1000' 을 뒤에 붙여 '21/1000' 으로 읽는다.
@@ -1032,14 +1069,30 @@ def read_fragments(full, ui=None, s=1.0):
     lower = ui[y0:]
     scaled = s > 1.01
     # 숫자 줄의 왼쪽 위 = × 에서 (-140, +36), 게이지 왼쪽 끝에서 (-3, 0). 줄인 화면은 흐려서 기준을 조금 낮춘다
-    for tmpl, dx, dy, thr in ((SOL_CLOSE, -140, 36, 0.78 if scaled else 0.9),
-                              (SOL_GAUGE, -3, 0, 0.82 if scaled else 0.85)):
-        _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(lower, tmpl, cv2.TM_CCOEFF_NORMED))
-        if v >= thr:
-            break
-    else:
-        return None
-    x, y = x + dx, y + y0 + dy
+    marks = ((SOL_CLOSE, -140, 36, 0.78 if scaled else 0.9), (SOL_GAUGE, -3, 0, 0.82 if scaled else 0.85))
+    hit, last = None, _SOL_SEEN.get(lower.shape[:2])
+    if last is not None:                            # 창은 잘 안 움직이니 지난번 자리 근처만 먼저
+        i, px, py = last
+        tmpl, dx, dy, thr = marks[i]
+        ax, ay = max(0, px - 8), max(0, py - 8)
+        near = lower[ay:py + tmpl.shape[0] + 8, ax:px + tmpl.shape[1] + 8]
+        if near.shape[0] >= tmpl.shape[0] and near.shape[1] >= tmpl.shape[1]:
+            _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(near, tmpl, cv2.TM_CCOEFF_NORMED))
+            if v >= thr:
+                hit = (i, x + ax, y + ay)
+    if hit is None:
+        for i, (tmpl, dx, dy, thr) in enumerate(marks):
+            _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(lower, tmpl, cv2.TM_CCOEFF_NORMED))
+            if v >= thr:
+                hit = (i, x, y)
+                break
+        else:
+            _SOL_SEEN.clear()
+            return None
+    _SOL_SEEN.clear()
+    _SOL_SEEN[lower.shape[:2]] = hit
+    i, x, y = hit
+    x, y = x + marks[i][1], y + y0 + marks[i][2]
     rh, rw, split = round(18 * s), round(160 * s), round(88 * s)
     X, Y = round(x * s), round(y * s)
     row = full[Y:Y + rh, max(0, X):X + rw]
@@ -1259,7 +1312,7 @@ class Grabber:
         if full is None:
             return None, None
         now = time.time()
-        if full.mean() < 3:                      # 맵 이동 등으로 화면이 잠깐 까매짐
+        if not is_bright(full):                  # 맵 이동 등으로 화면이 잠깐 까매짐
             return None, "화면 전환 중…"
         if self.band is None or now - self.last_band_find > 5.0:
             found = find_exp_band(full)
@@ -1427,14 +1480,25 @@ class PipWindow:
                 wdg.bind("<Double-Button-1>", lambda e: app.show_window(), add="+")
 
         pos = app.cfg.get("pip_pos")
-        x, y = (pos if pos else (40, 160))
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        x, y = max(0, min(int(x), sw - 120)), max(0, min(int(y), sh - 80))
+        x, y = (int(pos[0]), int(pos[1])) if pos else (40, 160)
+        if not self.on_some_monitor(x, y):     # 지난 위치의 모니터가 빠졌으면 주 모니터 안으로
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+            x, y = max(0, min(x, sw - 120)), max(0, min(y, sh - 80))
         tk.Toplevel.wm_geometry(win, f"+{x}+{y}")        # 실제 화면 좌표 그대로 (배율 적용 안 함)
         win.deiconify()
         win.after(150, self.exclude_from_capture)
         self.update(None)
         self.tick()
+
+    @staticmethod
+    def on_some_monitor(x, y):
+        """창 왼쪽 위 (x, y) 에서 창이 충분히 보이는 모니터가 있는지 (두 번째 모니터 포함)."""
+        try:
+            with mss.MSS() as sct:
+                return any(m["left"] <= x <= m["left"] + m["width"] - 120
+                           and m["top"] <= y <= m["top"] + m["height"] - 80 for m in sct.monitors[1:])
+        except Exception:
+            return False
 
     @staticmethod
     def all_widgets(w):
@@ -1512,10 +1576,12 @@ class PipWindow:
         else:
             big, sub, color = "곧 떠요", "룬 기다리는 중", C["mint"]
             bar, bar_color = 1.0, C["mint"]
-        self.rune_big.configure(text=big, text_color=color)
-        self.rune_sub.configure(text=sub)
-        self.rune_bar.configure(progress_color=bar_color)
-        self.rune_bar.set(bar)
+        set_w(self.rune_big, text=big, text_color=color)
+        set_w(self.rune_sub, text=sub)
+        set_w(self.rune_bar, progress_color=bar_color)
+        if getattr(self, "_bar", None) != bar:
+            self._bar = bar
+            self.rune_bar.set(bar)
         # --- 부스터
         b = d.get("booster") if d else None
         warn = False
@@ -1532,12 +1598,12 @@ class PipWindow:
             val, vcolor = f"{b['secs']}초", C["mint"]
         if warn:
             hot = "#E2525C" if self.flash else "#7A1F28"
-            self.boost_box.configure(fg_color=hot)
+            set_w(self.boost_box, fg_color=hot)
             border = "#E2525C"
         else:
-            self.boost_box.configure(fg_color=C["field"])
-        self.boost_val.configure(text=val, text_color=vcolor)
-        self.box.configure(border_color=border)
+            set_w(self.boost_box, fg_color=C["field"])
+        set_w(self.boost_val, text=val, text_color=vcolor)
+        set_w(self.box, border_color=border)
 
 
 class App:
@@ -1902,7 +1968,7 @@ class App:
             self.status_card.configure(fg_color=card_bg,
                                        border_color=color if state == "rune" else C["line"])
         if detail is not None:
-            self.detail.configure(text=detail)
+            set_w(self.detail, text=detail)
 
     def reset_stats(self):
         self.hist_shown = 0.0
@@ -1914,11 +1980,11 @@ class App:
         v = self.stat_values
 
         def put(key, main, sub=" "):
-            v[key][0].configure(text=main)
-            v[key][1].configure(text=sub)
+            set_w(v[key][0], text=main)
+            set_w(v[key][1], text=sub)
 
         today = time.strftime("%m월 %d일").lstrip("0").replace(" 0", " ")
-        self.record_title.configure(text=f"오늘 사냥 기록 · {today}")
+        set_w(self.record_title, text=f"오늘 사냥 기록 · {today}")
         if snap is None:
             snap = self.stats.snapshot()
         put("gain", f"+{snap['gained_pct']:.3f}%", fmt_korean(snap["gained_exp"]) if snap["gained_exp"] else " ")
@@ -1930,7 +1996,7 @@ class App:
             parts.append(f"지금 {snap['pct']:.3f}%")
         if snap["levels"]:
             parts.append(f"레벨업 {snap['levels']}번!")
-        self.level_label.configure(text=" · ".join(parts))
+        set_w(self.level_label, text=" · ".join(parts))
         if time.time() - self.hist_shown > 5:
             self.show_history()
 
@@ -2131,32 +2197,33 @@ class App:
         if not self.running:
             for kind, w in self.main_rows.items():
                 on = self.cfg[f"{kind}_enabled"]
-                w["until"].configure(text="--")
-                w["status"].configure(text="● 감지 대기" if on else "● 꺼짐",
-                                      text_color="#5BB8D6" if on else C["gray"])
+                set_w(w["until"], text="--")
+                set_w(w["status"], text="● 감지 대기" if on else "● 꺼짐",
+                      text_color="#5BB8D6" if on else C["gray"])
 
     def update_main_rows(self, rune_state, exp_state):
         """감시 중 룬 · 사냥 줄의 상태 칸."""
         rs = {"off": ("● 꺼짐", C["gray"]), "search": ("● 미니맵 찾는 중", "#F5B14C"),
               "watch": ("● 감지 중", C["mint"]), "rune": ("● 룬 있어요!", C["rune"])}.get(rune_state)
         if rs:
-            self.main_rows["rune"]["status"].configure(text=rs[0], text_color=rs[1])
+            set_w(self.main_rows["rune"]["status"], text=rs[0], text_color=rs[1])
         es = {"off": ("● 꺼짐", C["gray"]), "search": ("● 찾는 중", "#F5B14C"), "wait": ("● 확인 중", "#F5B14C"),
               "ok": ("● 사냥 중", C["mint"]), "stopped": ("● 멈췄어요!", "#E2525C")}.get(exp_state)
         if not self.cfg["exp_enabled"]:
             es = ("● 알림 꺼짐", C["gray"])
         if es:
-            self.main_rows["exp"]["status"].configure(text=es[0], text_color=es[1])
+            set_w(self.main_rows["exp"]["status"], text=es[0], text_color=es[1])
         idle = self.exp_idle_now
         lim = self.cfg["exp_idle_seconds"]
+        until = self.main_rows["exp"]["until"]
         if not self.cfg["exp_enabled"]:
-            self.main_rows["exp"]["until"].configure(text="--")
+            set_w(until, text="--")
         elif exp_state == "ok" and idle is not None:
-            self.main_rows["exp"]["until"].configure(text=fmt_secs(max(0, lim - idle)))
+            set_w(until, text=fmt_secs(max(0, lim - idle)))
         elif exp_state == "stopped":
-            self.main_rows["exp"]["until"].configure(text="지금!")
+            set_w(until, text="지금!")
         else:
-            self.main_rows["exp"]["until"].configure(text="--")
+            set_w(until, text="--")
 
     def option_dialog(self, title):
         dlg = ctk.CTkToplevel(self.root, fg_color=C["bg"])
@@ -2220,6 +2287,14 @@ class App:
     def potion_icon_image(self, kind, icon=None):
         """실제 버프 아이콘(시간 글자 포함). 없으면 저장해 둔 아이콘을 흐리게."""
         if icon is None:
+            cache = self.__dict__.setdefault("_dim_icons", {})
+            if kind not in cache:
+                cache[kind] = self._potion_icon_image(kind)
+            return cache[kind]
+        return self._potion_icon_image(kind, icon)
+
+    def _potion_icon_image(self, kind, icon=None):
+        if icon is None:
             data = np.fromfile(str(ASSETS / POTIONS[kind]["icon"]), np.uint8)
             icon = cv2.imdecode(data, cv2.IMREAD_COLOR)
             icon = cv2.addWeighted(icon, 0.45, np.full_like(icon, 250), 0.55, 0)
@@ -2251,10 +2326,10 @@ class App:
 
     def refresh_potion_settings(self, kind):
         w, ps = self.potion_rows[kind], self.cfg["potion_settings"][kind]
-        w["sw_text"].configure(text="켜짐" if ps["enabled"] else "꺼짐",
-                               text_color=C["text"] if ps["enabled"] else C["sub"])
-        w["before"].configure(text=f"{ps['before']}초 전 ✎")
-        w["repeat"].configure(text="사용 안 함" if not ps["repeat"] else f"{ps['repeat']}초마다")
+        set_w(w["sw_text"], text="켜짐" if ps["enabled"] else "꺼짐",
+              text_color=C["text"] if ps["enabled"] else C["sub"])
+        set_w(w["before"], text=f"{ps['before']}초 전 ✎")
+        set_w(w["repeat"], text="사용 안 함" if not ps["repeat"] else f"{ps['repeat']}초마다")
 
     def reset_potion_rows(self):
         for kind, w in self.potion_rows.items():
@@ -2263,9 +2338,10 @@ class App:
                 lb.pack_forget()
             w["name"].pack_forget()
             self.default_potion_icons(kind)
-            w["until"].configure(text="--")
+            w["icon_sig"] = ()                  # 지금 기본 아이콘을 보여 주는 중
+            set_w(w["until"], text="--")
             on = self.cfg["potion_settings"][kind]["enabled"]
-            w["status"].configure(text="● 감지 대기" if on else "● 꺼짐", text_color="#5BB8D6" if on else C["gray"])
+            set_w(w["status"], text="● 감지 대기" if on else "● 꺼짐", text_color="#5BB8D6" if on else C["gray"])
 
     def show_potions(self, data):
         for kind, d in data.items():
@@ -2273,25 +2349,28 @@ class App:
             ps = self.cfg["potion_settings"][kind]
             self.refresh_potion_settings(kind)
             icons = d["icons"][:5]
-            for lb in w["icons"]:
-                lb.pack_forget()
-            w["name"].pack_forget()
-            if icons:
-                for lb, ic in zip(w["icons"], icons):
-                    lb.configure(image=self.potion_icon_image(kind, ic))
-                    lb.pack(side="left", padx=(0, 6))
-            else:
-                self.default_potion_icons(kind)
+            sig = tuple(ic.tobytes() for ic in icons)
+            if w.get("icon_sig") != sig:
+                w["icon_sig"] = sig
+                for lb in w["icons"]:
+                    lb.pack_forget()
+                w["name"].pack_forget()
+                if icons:
+                    for lb, ic in zip(w["icons"], icons):
+                        lb.configure(image=self.potion_icon_image(kind, ic))
+                        lb.pack(side="left", padx=(0, 6))
+                else:
+                    self.default_potion_icons(kind)
             secs = d["secs"]
             if not ps["enabled"] or not d.get("active", bool(icons)):
-                w["until"].configure(text="--")
+                set_w(w["until"], text="--")
             elif secs is None:
-                w["until"].configure(text="10분 이상")
+                set_w(w["until"], text="10분 이상")
             else:
-                w["until"].configure(text=fmt_secs(max(0, secs - ps["before"])) if secs > ps["before"] else "지금!")
+                set_w(w["until"], text=fmt_secs(max(0, secs - ps["before"])) if secs > ps["before"] else "지금!")
             status = {"off": ("● 꺼짐", C["gray"]), "wait": ("● 감지 대기", "#5BB8D6"),
                       "watch": ("● 감지 중", C["mint"]), "alert": ("● 곧 끝나요!", "#E2525C")}[d["status"]]
-            w["status"].configure(text=status[0], text_color=status[1])
+            set_w(w["status"], text=status[0], text_color=status[1])
 
     def edit_potion(self, kind):
         ps = self.cfg["potion_settings"][kind]
@@ -2350,10 +2429,14 @@ class App:
         dlg.after(50, lambda: (dlg.lift(), dlg.focus_force(), dlg.grab_set()))
 
     def set_exp(self, state, text):
-        self.exp_dot.configure(text_color=EXP_COLORS[state])
-        self.exp_label.configure(text=text, text_color="#E2525C" if state == "stopped" else C["sub"])
+        set_w(self.exp_dot, text_color=EXP_COLORS[state])
+        set_w(self.exp_label, text=text, text_color="#E2525C" if state == "stopped" else C["sub"])
 
     def show_preview(self, img, blobs):
+        sig = (img.shape, hash(img.tobytes()), tuple(blobs))
+        if sig == getattr(self, "_preview_sig", None):
+            return
+        self._preview_sig = sig
         view = img.copy()
         for x, y, w, h in blobs:
             cv2.rectangle(view, (x - 3, y - 3), (x + w + 3, y + h + 3), (80, 230, 255), 2)
@@ -2361,9 +2444,11 @@ class App:
         size = (max(1, int(view.shape[1] * scale)), max(1, int(view.shape[0] * scale)))
         pil = Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
         self.preview.configure(image=ctk.CTkImage(light_image=pil, size=size), text="")
+        self.preview._last_kw = None
 
     def clear_preview(self, text="감시를 시작하면 미니맵이 여기 보여요"):
-        self.preview.configure(image=None, text=text)
+        self._preview_sig = None
+        set_w(self.preview, image=None, text=text)
 
     # ---- 대상 선택
     def list_sources(self):
@@ -2575,6 +2660,8 @@ class App:
     def apply(self, rune, exp, preview, stats=None, potion=None, pip=None):
         if pip is not None and self.pip is not None:
             self.pip.update(pip)
+        if self.root.state() in ("withdrawn", "iconic"):     # 큰 창이 숨어 있으면 그릴 필요 없음 (PIP 만)
+            return
         self.set_state(*rune)
         self.set_exp(*exp)
         self.update_main_rows(rune[0], exp[0])
@@ -2622,10 +2709,11 @@ class App:
                     full, msg, how = None, f"캡처 오류: {e}", ""
                 ui, ui_s = ui_view(full)              # 큰 화면은 768 높이로 줄인 그림에서 아이콘·창을 찾는다
 
+                bright = is_bright(full)               # 맵 이동 중엔 화면이 까맣다
                 mm, mmsg = grabber.minimap(full)       # 룬 + 맵 이동 감지(사냥 기록)에 항상 필요
 
                 # --- 맵 이동 감지: 화면이 까매지거나 미니맵이 달라지면 새 맵
-                new_map = full is not None and full.mean() < 3
+                new_map = full is not None and not bright
                 if mm is not None and map_changed(map_fp, map_shape, mm):
                     new_map = True
                     map_fp, map_shape = minimap_fingerprint(mm), mm.shape[:2]
@@ -2666,7 +2754,7 @@ class App:
                         preview = (mm, blobs)
 
                 # --- 룬 쿨타임 아이콘: 없던 아이콘이 새로 생기면 방금 룬을 쓴 것 (미니맵을 놓쳤을 때 대비)
-                if cfg["rune_enabled"] and full is not None and full.mean() >= 3 and now - last_cd_check >= 1.0:
+                if cfg["rune_enabled"] and bright and now - last_cd_check >= 1.0:
                     last_cd_check = now
                     seen = find_rune_cooldown(ui)
                     used = cfg.get("rune_used_at")
@@ -2719,7 +2807,7 @@ class App:
                         if reading:
                             self.stats.update(*reading)
                             last_read = now
-                if full is not None and full.mean() >= 3:
+                if bright:
                     # 조각: 3초마다. 같은 값이 두 번 연속이면 반영
                     for key, reader, upd, every in (("frag", read_fragments, self.stats.update_frag, 3.0),):
                         if now - loot[key + "_at"] < every:
@@ -2735,7 +2823,7 @@ class App:
 
                 # --- 비약·부스터: 버프창에서 아이콘을 찾고, 노란 시간 글자가 설정한 시점 이하가 되면 알림
                 potion = {}
-                if full is not None and full.mean() >= 3 and now - last_potion_find > 2.0:
+                if bright and now - last_potion_find > 2.0:
                     on_kinds = {k for row, (_, ks) in BUFF_ROWS.items()
                                 if row != "booster" and cfg["potion_settings"][row]["enabled"] for k in ks}
                     potion_cells = find_potions(ui, on_kinds) if on_kinds else []   # 꺼진 줄은 확인 안 함
