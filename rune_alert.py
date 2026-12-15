@@ -60,11 +60,23 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.2"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.3"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
 DATA_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
+ERROR_LOG = DATA_DIR / "errors.txt"     # 감시 중 난 오류 (창 없이 켜면 오류가 화면에 안 보여서)
+
+
+def log_error(where):
+    import traceback
+    try:
+        if ERROR_LOG.exists() and ERROR_LOG.stat().st_size > 512 * 1024:   # 너무 커지면 새로
+            ERROR_LOG.unlink()
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {where}\n{traceback.format_exc()}\n")
+    except Exception:
+        pass
 CONFIG_PATH = DATA_DIR / "config.json"
 SOUNDS_DIR = APP_DIR / "sounds"     # 여기에 .wav 를 넣으면 알림 소리 목록에 나타난다
 EXP_VOICE = APP_DIR / "voices" / "exp_stop.wav"   # "경험치가 오르지 않고 있어요!" (MeloTTS 목소리)
@@ -1217,11 +1229,15 @@ class WindowStream:
         return self.closed or time.time() - last > 8
 
     def stop(self):
+        """멈추기는 뒤에서: 캡처 쪽이 응답이 없으면 control.stop() 이 끝나지 않아 감시 전체가 멈췄었다."""
         self.stopping = True
-        try:
-            self.control.stop()
-        except Exception:
-            pass
+
+        def job():
+            try:
+                self.control.stop()
+            except Exception:
+                pass
+        threading.Thread(target=job, daemon=True).start()
 
 
 class Grabber:
@@ -2649,6 +2665,7 @@ class App:
     def start(self):
         self.sync_cfg()
         self.running = True
+        self.watch_gen = getattr(self, "watch_gen", 0) + 1   # 감시를 다시 켜면 이전 감시(멈춰 있던 것)는 깨어나도 끝나게
         self.set_exp("wait", "경험치바를 찾는 중…")
         self.toggle_btn.configure(text="감시 멈추기", fg_color="#3A3F4A", hover_color="#474D5A")
         self.set_state("search", "미니맵을 찾고 있어요…")
@@ -2677,6 +2694,7 @@ class App:
             self.show_preview(*preview)
 
     def watch_loop(self):
+        gen = self.watch_gen
         present, absent = 0, 0
         rune_on = False
         last_alert = 0.0
@@ -2700,183 +2718,187 @@ class App:
         last_thumb = 0.0
         loot = {"frag_at": 0.0, "frag": None}   # 조각: 마지막으로 읽은 값 (두 번 같아야 믿음)
         try:
-            while self.running:
-                cfg = self.cfg
-                now = time.time()
+            while self.running and gen == self.watch_gen:
                 try:
-                    full, msg, how = grabber.full_image()
-                except Exception as e:
-                    full, msg, how = None, f"캡처 오류: {e}", ""
-                ui, ui_s = ui_view(full)              # 큰 화면은 768 높이로 줄인 그림에서 아이콘·창을 찾는다
+                    cfg = self.cfg
+                    now = time.time()
+                    try:
+                        full, msg, how = grabber.full_image()
+                    except Exception as e:
+                        full, msg, how = None, f"캡처 오류: {e}", ""
+                    ui, ui_s = ui_view(full)              # 큰 화면은 768 높이로 줄인 그림에서 아이콘·창을 찾는다
 
-                bright = is_bright(full)               # 맵 이동 중엔 화면이 까맣다
-                mm, mmsg = grabber.minimap(full)       # 룬 + 맵 이동 감지(사냥 기록)에 항상 필요
+                    bright = is_bright(full)               # 맵 이동 중엔 화면이 까맣다
+                    mm, mmsg = grabber.minimap(full)       # 룬 + 맵 이동 감지(사냥 기록)에 항상 필요
 
-                # --- 맵 이동 감지: 화면이 까매지거나 미니맵이 달라지면 새 맵
-                new_map = full is not None and not bright
-                if mm is not None and map_changed(map_fp, map_shape, mm):
-                    new_map = True
-                    map_fp, map_shape = minimap_fingerprint(mm), mm.shape[:2]
-                if new_map:
-                    last_map_change = now
-                    map_exp_changes, hunting_map = 0, False
-                    exp_ref = None
+                    # --- 맵 이동 감지: 화면이 까매지거나 미니맵이 달라지면 새 맵
+                    new_map = full is not None and not bright
+                    if mm is not None and map_changed(map_fp, map_shape, mm):
+                        new_map = True
+                        map_fp, map_shape = minimap_fingerprint(mm), mm.shape[:2]
+                    if new_map:
+                        last_map_change = now
+                        map_exp_changes, hunting_map = 0, False
+                        exp_ref = None
 
-                # --- 룬
-                preview = None
-                if not cfg["rune_enabled"]:
-                    present = absent = 0
-                    rune_on = False
-                    rune = ("off", how or msg)
-                    preview = "룬 알림이 꺼져 있어요"
-                else:
-                    if mm is None:
-                        rune = ("search", mmsg or msg)
+                    # --- 룬
+                    preview = None
+                    if not cfg["rune_enabled"]:
+                        present = absent = 0
+                        rune_on = False
+                        rune = ("off", how or msg)
+                        preview = "룬 알림이 꺼져 있어요"
                     else:
-                        blobs = detect_runes(mm[3:-3, 3:-3], cfg)   # 테두리 안쪽만
-                        blobs = [(x + 3, y + 3, w, h) for x, y, w, h in blobs]
-                        if blobs:
-                            present, absent = present + 1, 0
+                        if mm is None:
+                            rune = ("search", mmsg or msg)
                         else:
-                            present, absent = 0, absent + 1
-                        if not rune_on and present >= 2:
-                            rune_on, last_alert = True, now
-                            alert(cfg)
-                        elif rune_on and absent >= 5:
-                            rune_on = False
-                            if now - last_map_change > 8:      # 맵을 옮긴 게 아니라 룬이 사라짐 = 룬을 씀
-                                self.root.after(0, self.mark_rune_used)
-                        elif rune_on and cfg["repeat_seconds"] > 0 and now - last_alert >= cfg["repeat_seconds"]:
-                            last_alert = now
-                            alert(cfg)
-                        where = "직접 지정한 미니맵" if cfg.get("manual_region") else how
-                        rune = ("rune", f"{where}\n얼른 룬을 풀러 가요!") if rune_on else ("watch", where)
-                        preview = (mm, blobs)
+                            blobs = detect_runes(mm[3:-3, 3:-3], cfg)   # 테두리 안쪽만
+                            blobs = [(x + 3, y + 3, w, h) for x, y, w, h in blobs]
+                            if blobs:
+                                present, absent = present + 1, 0
+                            else:
+                                present, absent = 0, absent + 1
+                            if not rune_on and present >= 2:
+                                rune_on, last_alert = True, now
+                                alert(cfg)
+                            elif rune_on and absent >= 5:
+                                rune_on = False
+                                if now - last_map_change > 8:      # 맵을 옮긴 게 아니라 룬이 사라짐 = 룬을 씀
+                                    self.root.after(0, self.mark_rune_used)
+                            elif rune_on and cfg["repeat_seconds"] > 0 and now - last_alert >= cfg["repeat_seconds"]:
+                                last_alert = now
+                                alert(cfg)
+                            where = "직접 지정한 미니맵" if cfg.get("manual_region") else how
+                            rune = ("rune", f"{where}\n얼른 룬을 풀러 가요!") if rune_on else ("watch", where)
+                            preview = (mm, blobs)
 
-                # --- 룬 쿨타임 아이콘: 없던 아이콘이 새로 생기면 방금 룬을 쓴 것 (미니맵을 놓쳤을 때 대비)
-                if cfg["rune_enabled"] and bright and now - last_cd_check >= 1.0:
-                    last_cd_check = now
-                    seen = find_rune_cooldown(ui)
+                    # --- 룬 쿨타임 아이콘: 없던 아이콘이 새로 생기면 방금 룬을 쓴 것 (미니맵을 놓쳤을 때 대비)
+                    if cfg["rune_enabled"] and bright and now - last_cd_check >= 1.0:
+                        last_cd_check = now
+                        seen = find_rune_cooldown(ui)
+                        used = cfg.get("rune_used_at")
+                        if seen and cd_icon_seen is False and (used is None or now - used > 60):
+                            self.root.after(0, self.mark_rune_used)
+                        cd_icon_seen = seen
+
+                    # --- 사냥(경험치): 기록은 항상, '사냥 확인' 스위치는 멈춤 알림 소리만 켜고 끈다
+                    if True:
+                        band, emsg = grabber.exp_band(full)
+                        if band is None:
+                            exp = ("search", emsg or msg or "경험치바를 찾는 중…")
+                        else:
+                            if exp_ref is None:
+                                exp_ref, exp_last_change, exp_seen_change, exp_alerted_at = band, now, False, 0.0
+                            elif exp_changed(exp_ref, band):
+                                gap = now - exp_last_change
+                                if map_exp_changes >= 1 and gap <= HUNT_GAP_SECONDS:
+                                    self.stats.hunt_seconds += gap      # 같은 맵에서 연달아 오른 사이 시간 = 사냥한 시간
+                                exp_ref, exp_last_change, exp_seen_change, exp_alerted_at = band, now, True, 0.0
+                                last_read = 0.0                      # 바뀌었으니 숫자 바로 읽기
+                                map_exp_changes += 1
+                                if map_exp_changes >= 2:
+                                    hunting_map = True
+                            idle = now - exp_last_change
+                            self.exp_idle_now = idle
+                            limit = cfg["exp_idle_seconds"]
+                            if not hunting_map:
+                                exp = ("wait", "사냥터 확인 중… (마을에선 안 울려요)")
+                            elif idle >= limit:
+                                if cfg["exp_enabled"] and (exp_alerted_at == 0.0 or now - exp_alerted_at >= limit):
+                                    exp_alerted_at = now
+                                    alert_exp()
+                                exp = ("stopped", f"{fmt_secs(idle)}째 경험치가 그대로예요!")
+                            elif exp_seen_change:
+                                exp = ("ok", f"사냥 중 · 마지막 경험치 변화 {fmt_secs(idle)} 전")
+                            else:
+                                exp = ("wait", f"경험치 변화를 기다리는 중… ({fmt_secs(idle)})")
+
+                    # --- 사냥 기록: 숫자가 바뀌었을 때(또는 10초마다) 읽고, 실제로 사냥 중인 시간만 센다
+                    stats = None
+                    if self.stats.roll_day():               # 24:00 지나면 새 날
+                        exp_ref = None
+                    if now - last_save > 30:
+                        self.stats.save()
+                        last_save = now
+                    if band is not None:
+                        if now - last_read > 10:
+                            reading = read_exp(full, grabber.band)
+                            if reading:
+                                self.stats.update(*reading)
+                                last_read = now
+                    if bright:
+                        # 조각: 3초마다. 같은 값이 두 번 연속이면 반영
+                        for key, reader, upd, every in (("frag", read_fragments, self.stats.update_frag, 3.0),):
+                            if now - loot[key + "_at"] < every:
+                                continue
+                            loot[key + "_at"] = now
+                            n = reader(full, ui, ui_s)
+                            if n is not None and n == loot[key]:
+                                upd(n)
+                            loot[key] = n
+                    if band is not None or self.stats.frag_last is not None:
+                        stats = self.stats.snapshot()
+                    last_loop = now
+
+                    # --- 비약·부스터: 버프창에서 아이콘을 찾고, 노란 시간 글자가 설정한 시점 이하가 되면 알림
+                    potion = {}
+                    if bright and now - last_potion_find > 2.0:
+                        on_kinds = {k for row, (_, ks) in BUFF_ROWS.items()
+                                    if row != "booster" and cfg["potion_settings"][row]["enabled"] for k in ks}
+                        potion_cells = find_potions(ui, on_kinds) if on_kinds else []   # 꺼진 줄은 확인 안 함
+                        last_potion_find = now
+                    for kind, (_, kinds) in BUFF_ROWS.items():
+                        ps = cfg["potion_settings"][kind]
+                        st = pstate.setdefault(kind, {"low": 0, "alerted": False, "last": 0.0, "low_seen": 0.0})
+                        cells = sorted(((x, y) for k, x, y in potion_cells if k in kinds), key=lambda c: (c[1], c[0])) \
+                            if full is not None and ps["enabled"] else []      # 끄면 아이콘 · 남은 시간도 안 읽음
+                        icons, secs_list = [], []
+                        for x, y in cells:
+                            icons.append(ui[y:y + 30, x:x + 30].copy())
+                            if ui_s > 1.01:                    # 시간 글자는 원래 크기 그림에서 읽는다
+                                X, Y, n = round(x * ui_s), round(y * ui_s), round(30 * ui_s)
+                                secs_list.append(read_buff_seconds(full[Y:Y + n, X:X + n]))
+                            else:
+                                secs_list.append(read_buff_seconds(full[y:y + 30, x:x + 30]))
+                        known = [t for t in secs_list if t is not None]
+                        secs = min(known) if known else None          # 가장 먼저 끝나는 것 기준
+                        active = bool(cells)
+                        if kind == "booster":
+                            active, secs = self.booster_secs(ui, boost, now) if ps["enabled"] else (False, None)
+                        status = "off" if not ps["enabled"] else ("watch" if active else "wait")
+                        if ps["enabled"] and active:
+                            if secs is not None and secs <= ps["before"]:
+                                st["low"] += 1
+                                st["low_seen"] = now
+                                status = "alert"
+                                if st["low"] >= 2 and not st["alerted"]:
+                                    st["alerted"], st["last"] = True, now
+                                    alert_potion(kind, ps.get("sound"))
+                                elif st["alerted"] and ps["repeat"] and now - st["last"] >= ps["repeat"]:
+                                    st["last"] = now
+                                    alert_potion(kind, ps.get("sound"))
+                            else:
+                                st["low"] = 0
+                        if st["alerted"] and now - st["low_seen"] > 5:     # 끝났거나 새로 씀
+                            st["alerted"] = False
+                        potion[kind] = {"icons": icons, "secs": secs, "status": status, "active": active}
+
+                    if full is not None and now - last_thumb > 5:     # 감시할 화면 미리보기 갱신
+                        small = cv2.resize(full, (160, max(1, int(full.shape[0] * 160 / full.shape[1]))))
+                        self.root.after(0, lambda im=small: self.update_source_card(im))
+                        last_thumb = now
+
                     used = cfg.get("rune_used_at")
-                    if seen and cd_icon_seen is False and (used is None or now - used > 60):
-                        self.root.after(0, self.mark_rune_used)
-                    cd_icon_seen = seen
-
-                # --- 사냥(경험치): 기록은 항상, '사냥 확인' 스위치는 멈춤 알림 소리만 켜고 끈다
-                if True:
-                    band, emsg = grabber.exp_band(full)
-                    if band is None:
-                        exp = ("search", emsg or msg or "경험치바를 찾는 중…")
-                    else:
-                        if exp_ref is None:
-                            exp_ref, exp_last_change, exp_seen_change, exp_alerted_at = band, now, False, 0.0
-                        elif exp_changed(exp_ref, band):
-                            gap = now - exp_last_change
-                            if map_exp_changes >= 1 and gap <= HUNT_GAP_SECONDS:
-                                self.stats.hunt_seconds += gap      # 같은 맵에서 연달아 오른 사이 시간 = 사냥한 시간
-                            exp_ref, exp_last_change, exp_seen_change, exp_alerted_at = band, now, True, 0.0
-                            last_read = 0.0                      # 바뀌었으니 숫자 바로 읽기
-                            map_exp_changes += 1
-                            if map_exp_changes >= 2:
-                                hunting_map = True
-                        idle = now - exp_last_change
-                        self.exp_idle_now = idle
-                        limit = cfg["exp_idle_seconds"]
-                        if not hunting_map:
-                            exp = ("wait", "사냥터 확인 중… (마을에선 안 울려요)")
-                        elif idle >= limit:
-                            if cfg["exp_enabled"] and (exp_alerted_at == 0.0 or now - exp_alerted_at >= limit):
-                                exp_alerted_at = now
-                                alert_exp()
-                            exp = ("stopped", f"{fmt_secs(idle)}째 경험치가 그대로예요!")
-                        elif exp_seen_change:
-                            exp = ("ok", f"사냥 중 · 마지막 경험치 변화 {fmt_secs(idle)} 전")
-                        else:
-                            exp = ("wait", f"경험치 변화를 기다리는 중… ({fmt_secs(idle)})")
-
-                # --- 사냥 기록: 숫자가 바뀌었을 때(또는 10초마다) 읽고, 실제로 사냥 중인 시간만 센다
-                stats = None
-                if self.stats.roll_day():               # 24:00 지나면 새 날
-                    exp_ref = None
-                if now - last_save > 30:
-                    self.stats.save()
-                    last_save = now
-                if band is not None:
-                    if now - last_read > 10:
-                        reading = read_exp(full, grabber.band)
-                        if reading:
-                            self.stats.update(*reading)
-                            last_read = now
-                if bright:
-                    # 조각: 3초마다. 같은 값이 두 번 연속이면 반영
-                    for key, reader, upd, every in (("frag", read_fragments, self.stats.update_frag, 3.0),):
-                        if now - loot[key + "_at"] < every:
-                            continue
-                        loot[key + "_at"] = now
-                        n = reader(full, ui, ui_s)
-                        if n is not None and n == loot[key]:
-                            upd(n)
-                        loot[key] = n
-                if band is not None or self.stats.frag_last is not None:
-                    stats = self.stats.snapshot()
-                last_loop = now
-
-                # --- 비약·부스터: 버프창에서 아이콘을 찾고, 노란 시간 글자가 설정한 시점 이하가 되면 알림
-                potion = {}
-                if bright and now - last_potion_find > 2.0:
-                    on_kinds = {k for row, (_, ks) in BUFF_ROWS.items()
-                                if row != "booster" and cfg["potion_settings"][row]["enabled"] for k in ks}
-                    potion_cells = find_potions(ui, on_kinds) if on_kinds else []   # 꺼진 줄은 확인 안 함
-                    last_potion_find = now
-                for kind, (_, kinds) in BUFF_ROWS.items():
-                    ps = cfg["potion_settings"][kind]
-                    st = pstate.setdefault(kind, {"low": 0, "alerted": False, "last": 0.0, "low_seen": 0.0})
-                    cells = sorted(((x, y) for k, x, y in potion_cells if k in kinds), key=lambda c: (c[1], c[0])) \
-                        if full is not None and ps["enabled"] else []      # 끄면 아이콘 · 남은 시간도 안 읽음
-                    icons, secs_list = [], []
-                    for x, y in cells:
-                        icons.append(ui[y:y + 30, x:x + 30].copy())
-                        if ui_s > 1.01:                    # 시간 글자는 원래 크기 그림에서 읽는다
-                            X, Y, n = round(x * ui_s), round(y * ui_s), round(30 * ui_s)
-                            secs_list.append(read_buff_seconds(full[Y:Y + n, X:X + n]))
-                        else:
-                            secs_list.append(read_buff_seconds(full[y:y + 30, x:x + 30]))
-                    known = [t for t in secs_list if t is not None]
-                    secs = min(known) if known else None          # 가장 먼저 끝나는 것 기준
-                    active = bool(cells)
-                    if kind == "booster":
-                        active, secs = self.booster_secs(ui, boost, now) if ps["enabled"] else (False, None)
-                    status = "off" if not ps["enabled"] else ("watch" if active else "wait")
-                    if ps["enabled"] and active:
-                        if secs is not None and secs <= ps["before"]:
-                            st["low"] += 1
-                            st["low_seen"] = now
-                            status = "alert"
-                            if st["low"] >= 2 and not st["alerted"]:
-                                st["alerted"], st["last"] = True, now
-                                alert_potion(kind, ps.get("sound"))
-                            elif st["alerted"] and ps["repeat"] and now - st["last"] >= ps["repeat"]:
-                                st["last"] = now
-                                alert_potion(kind, ps.get("sound"))
-                        else:
-                            st["low"] = 0
-                    if st["alerted"] and now - st["low_seen"] > 5:     # 끝났거나 새로 씀
-                        st["alerted"] = False
-                    potion[kind] = {"icons": icons, "secs": secs, "status": status, "active": active}
-
-                if full is not None and now - last_thumb > 5:     # 감시할 화면 미리보기 갱신
-                    small = cv2.resize(full, (160, max(1, int(full.shape[0] * 160 / full.shape[1]))))
-                    self.root.after(0, lambda im=small: self.update_source_card(im))
-                    last_thumb = now
-
-                used = cfg.get("rune_used_at")
-                cd_left = RUNE_COOLDOWN - (now - used) if used else None
-                cd_on = cd_left is not None and 0 < cd_left and not rune_on
-                pip = {"rune": rune[0], "rune_on": rune_on, "cd_on": cd_on,
-                       "cd_left": cd_left if cd_on else None, "cd_total": RUNE_COOLDOWN,
-                       "booster": potion.get("booster"), "booster_before": cfg["potion_settings"]["booster"]["before"]}
-                self.post(rune, exp, preview, stats, potion, pip)
-                time.sleep(cfg["interval"] if full is not None else 0.8)
+                    cd_left = RUNE_COOLDOWN - (now - used) if used else None
+                    cd_on = cd_left is not None and 0 < cd_left and not rune_on
+                    pip = {"rune": rune[0], "rune_on": rune_on, "cd_on": cd_on,
+                           "cd_left": cd_left if cd_on else None, "cd_total": RUNE_COOLDOWN,
+                           "booster": potion.get("booster"), "booster_before": cfg["potion_settings"]["booster"]["before"]}
+                    self.post(rune, exp, preview, stats, potion, pip)
+                    time.sleep(cfg["interval"] if full is not None else 0.8)
+                except Exception:          # 한 번 오류가 나도 감시는 계속 (전에는 여기서 조용히 멈췄음)
+                    log_error("감시 중 오류")
+                    time.sleep(1.0)
         finally:
             grabber.close()
 
