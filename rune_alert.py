@@ -60,7 +60,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.0"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.1"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -488,7 +488,7 @@ def _read_exp_scaled(strip, k):
 
 STATS_PATH = DATA_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
 HISTORY_PATH = DATA_DIR / "history.json"   # 날짜별 사냥 기록 {"2026-12-10": {...}}
-HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "meso", "sol_erda")
+HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda")
 
 
 def today_str():
@@ -511,13 +511,11 @@ class HuntStats:
     """오늘 사냥 기록: 얻은 경험치, 사냥한 시간. 자정(24:00)에 초기화된다."""
 
     FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda",
-              "meso", "meso_last", "frag_last")
+              "frag_last")
 
     def __init__(self):
         self.history = {}
-        self.meso_last = None       # 마지막으로 읽은 보유 메소 / 조각 수 (날이 바뀌어도 이어서 쓴다)
-        self.frag_last = None
-        self.meso_drop, self.meso_drop_val = 0, None   # 줄어든 메소를 몇 번 연달아 읽었는지
+        self.frag_last = None       # 마지막으로 읽은 조각 수 (날이 바뀌어도 이어서 쓴다)
         self.frag_drop, self.frag_drop_val = 0, None
         self.bad_ratio = 0              # 경험치·% 비율이 연달아 안 맞은 횟수
         try:
@@ -539,7 +537,6 @@ class HuntStats:
         self.levels = 0
         self.hunt_seconds = 0.0
         self.sol_erda = 0           # 오늘 얻은 솔 에르다 조각
-        self.meso = 0               # 오늘 얻은 메소
 
     def load(self):
         try:
@@ -549,7 +546,7 @@ class HuntStats:
             for k in list(d):                   # 숫자여야 할 칸에 이상한 값이 있으면 버린다
                 if k in HISTORY_KEYS and not _num(d[k]):
                     del d[k]
-                elif k in ("meso_last", "frag_last") and d[k] is not None and not _num(d[k]):
+                elif k == "frag_last" and d[k] is not None and not _num(d[k]):
                     del d[k]
                 elif k == "last" and d[k] is not None and not (isinstance(d[k], list) and len(d[k]) == 2
                                                                 and all(_num(x) for x in d[k])):
@@ -558,7 +555,7 @@ class HuntStats:
                     and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) > 0:
                 self.history[d["date"]] = {k: d.get(k, 0) for k in HISTORY_KEYS}   # 앱을 끈 채 날이 바뀜
                 self.save_history()
-                self.meso_last, self.frag_last = d.get("meso_last"), d.get("frag_last")
+                self.frag_last = d.get("frag_last")
             if d.get("date") == today_str():
                 for k in self.FIELDS:
                     if k in d:
@@ -572,7 +569,7 @@ class HuntStats:
                                              ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
-        if self.hunt_seconds or self.gained_pct or self.meso or self.sol_erda or self.date in self.history:
+        if self.hunt_seconds or self.gained_pct or self.sol_erda or self.date in self.history:
             self.history[self.date] = {k: getattr(self, k) for k in HISTORY_KEYS}
             self.save_history()
 
@@ -603,21 +600,9 @@ class HuntStats:
             return True
         return False
 
-    def update_meso(self, n):
-        """보유 메소를 읽을 때마다: 늘어난 만큼 더한다 (쓴 메소는 빼지 않음).
-        줄어든 값은 4번 연달아 읽혀야 믿는다 — 잘못 읽어 잠깐 줄었다 돌아오면 그만큼 번 걸로 세지 않게."""
-        if self.meso_last is not None and n < self.meso_last:
-            self.meso_drop = (self.meso_drop + 1) if self.meso_drop_val == n else 1
-            self.meso_drop_val = n
-            if self.meso_drop < 4:
-                return
-        self.meso_drop, self.meso_drop_val = 0, None
-        if self.meso_last is not None and 0 < n - self.meso_last <= 10 ** 10:
-            self.meso += n - self.meso_last
-        self.meso_last = n
-
     def update_frag(self, n):
-        """조각 개수를 읽을 때마다: 늘어난 만큼 더한다 (쓴 조각은 빼지 않음). 줄어든 값은 메소처럼 4번 연달아 읽혀야 믿는다."""
+        """조각 개수를 읽을 때마다: 늘어난 만큼 더한다 (쓴 조각은 빼지 않음). 줄어든 값은 4번 연달아 읽혀야 믿는다
+        — 잘못 읽어 잠깐 줄었다 돌아오면 그만큼 얻은 걸로 세지 않게."""
         if self.frag_last is not None and n < self.frag_last:
             self.frag_drop = (self.frag_drop + 1) if self.frag_drop_val == n else 1
             self.frag_drop_val = n
@@ -655,8 +640,7 @@ class HuntStats:
     def snapshot(self):
         return {"pct": self.last[1] if self.last else None, "gained_pct": self.gained_pct,
                 "gained_exp": self.gained_exp, "levels": self.levels,
-                "hunt_seconds": self.hunt_seconds, "sol_erda": self.sol_erda,
-                "meso": self.meso, "meso_last": self.meso_last, "frag_last": self.frag_last}
+                "hunt_seconds": self.hunt_seconds, "sol_erda": self.sol_erda, "frag_last": self.frag_last}
 
 
 def fmt_korean(n):
@@ -964,8 +948,8 @@ def find_rune_cooldown(full):
     return float(np.nan_to_num(res).max()) >= 0.8
 
 
-# ---------------------------------------------------------------- 메소 · 솔 에르다 조각 (Windows 글자 인식)
-# 메소는 인벤토리를 열었을 때 아래 메소 칸을, 조각은 화면 아래 솔 에르다 창의 오른쪽 숫자를 읽는다.
+# ---------------------------------------------------------------- 솔 에르다 조각 (Windows 글자 인식)
+# 화면 아래 솔 에르다 창의 오른쪽 숫자를 읽는다.
 
 try:
     import asyncio
@@ -1011,7 +995,6 @@ def _load_asset(name):
 
 SOL_CLOSE = _load_asset("sol_close.png")     # 솔 에르다 창 오른쪽 위 × (게이지가 얼마나 찼든 그대로라 먼저 찾는다)
 SOL_GAUGE = _load_asset("sol_gauge.png")     # 솔 에르다 창의 게이지 막대 왼쪽 끝 (× 가 가려졌을 때)
-MESO_FIELD = _load_asset("meso_field.png")   # 인벤토리 아래 금화 + 메소 칸
 
 
 def _white_text(img, thr=170):
@@ -1120,61 +1103,6 @@ def _read_count_scaled(band, spans, s):
             return None
         text += ranked[0][0]
     return int(text)
-
-
-def parse_meso(text):
-    t = text.replace(" ", "").replace(",", "").replace(".", "")
-    for wrong, right in (("역", "억"), ("악", "억"), ("익", "억"), ("엌", "억"),
-                         ("안", "만"), ("민", "만"), ("반", "만"), ("말", "만"),
-                         ("O", "0"), ("o", "0"), ("l", "1"), ("I", "1")):   # 글자 인식이 자주 헷갈리는 글자
-        t = t.replace(wrong, right)
-    m = re.fullmatch(r"(?:(\d+)억)?(?:(\d+)만)?(\d*)", t)
-    if not m or not any(m.groups()):
-        return None
-    eok, man, rest = (int(g) if g else 0 for g in m.groups())
-    if man >= 10000 or (m.group(1) or m.group(2)) and rest >= 10000:
-        return None
-    return eok * 10 ** 8 + man * 10 ** 4 + rest
-
-
-def read_meso(full, ui=None, s=1.0):
-    """인벤토리가 열려 있으면 보유 메소. 아니면 None.
-    큰 화면(s > 1)은 ui(768 높이로 줄인 화면)에서 메소 칸을 찾고 글자는 원래 화면(full)에서 읽는다."""
-    if MESO_FIELD is None or _OCR is None or full is None:
-        return None
-    scaled = s > 1.01
-    big, ui = full, (full if ui is None else ui)
-    full = ui
-    # 반으로 줄인 화면에서 먼저 대충 찾고(4배 빠름), 그 근처만 원래 크기로 다시 확인
-    small = cv2.resize(full, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-    tsmall = cv2.resize(MESO_FIELD, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-    _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(small, tsmall, cv2.TM_CCOEFF_NORMED))
-    if v < (0.7 if scaled else 0.75):
-        return None
-    x0, y0 = max(0, x * 2 - 6), max(0, y * 2 - 6)
-    near = full[y0:y0 + MESO_FIELD.shape[0] + 12, x0:x0 + MESO_FIELD.shape[1] + 12]
-    if near.shape[0] < MESO_FIELD.shape[0] or near.shape[1] < MESO_FIELD.shape[1]:
-        return None
-    _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(near, MESO_FIELD, cv2.TM_CCOEFF_NORMED))
-    if v < (0.8 if scaled else 0.85):          # 인벤토리가 살짝 비쳐서 배경에 따라 0.9 아래로 내려가기도 한다
-        return None
-    x, y = x + x0, y + y0
-    field = big[max(0, round((y - 2) * s)):round((y + 20) * s), round((x + 16) * s):round((x + 175) * s)]
-    for t in ocr_lines(field, 2 if scaled else 3):
-        n = parse_meso(t)
-        if n is not None:
-            return n
-    return None
-
-
-def fmt_meso_short(n):
-    """표에 넣을 짧은 메소: 1.23억, 4,560만, 9,999"""
-    n = int(n)
-    if n >= 10 ** 8:
-        return f"{n / 10 ** 8:.2f}억"
-    if n >= 10 ** 4:
-        return f"{n // 10 ** 4:,}만"
-    return f"{n:,}"
 
 
 BUFF_ROW_VOICES = {   # 버프 알림 줄마다의 목소리 (부드러운 목소리, MeloTTS 로 만듦)
@@ -1749,9 +1677,9 @@ class App:
         grid.grid_columnconfigure((0, 1), weight=1, uniform="c")
         self.stat_values = {}
         for i, (key, name) in enumerate([("gain", "얻은 경험치"), ("time", "사냥 시간"),
-                                         ("meso", "얻은 메소"), ("frag", "솔 에르다 조각")]):
+                                         ("frag", "솔 에르다 조각")]):
             cell = ctk.CTkFrame(grid, fg_color=C["field"], corner_radius=10)
-            cell.grid(row=i // 2, column=i % 2, sticky="ew", padx=4, pady=4)
+            cell.grid(row=i // 2, column=i % 2, columnspan=2 if i == 2 else 1, sticky="ew", padx=4, pady=4)
             ctk.CTkLabel(cell, text=name, font=f(11), text_color=C["sub"]).pack(anchor="w", padx=12, pady=(10, 0))
             val = ctk.CTkLabel(cell, text="-", font=f(19, True), text_color=C["text"], height=28)
             val.pack(anchor="w", padx=12, pady=(2, 0))
@@ -1764,14 +1692,14 @@ class App:
         ctk.CTkLabel(card, text="최근 7일", font=f(12, True), text_color=C["text"]).pack(anchor="w", padx=14, pady=(10, 4))
         tbl = ctk.CTkFrame(card, fg_color="transparent")
         tbl.pack(fill="x", padx=14, pady=(0, 10))
-        for col, w in enumerate((82, 82, 66, 68, 40)):
+        for col, w in enumerate((92, 96, 80, 60)):
             tbl.grid_columnconfigure(col, minsize=w)
-        for col, name in enumerate(("날짜", "사냥 시간", "경험치", "메소", "조각")):
+        for col, name in enumerate(("날짜", "사냥 시간", "경험치", "조각")):
             ctk.CTkLabel(tbl, text=name, font=f(11), text_color=C["sub"], height=20).grid(row=0, column=col, sticky="w")
         self.hist_rows = []
         for r_ in range(7):
             cells = [ctk.CTkLabel(tbl, text="", font=f(12, r_ == 0), text_color=C["text"], height=27, anchor="w")
-                     for _ in range(5)]
+                     for _ in range(4)]
             for col, c in enumerate(cells):
                 c.grid(row=r_ + 1, column=col, sticky="w")
             self.hist_rows.append(cells)
@@ -1995,8 +1923,6 @@ class App:
             snap = self.stats.snapshot()
         put("gain", f"+{snap['gained_pct']:.3f}%", fmt_korean(snap["gained_exp"]) if snap["gained_exp"] else " ")
         put("time", fmt_duration(snap["hunt_seconds"]), "실제로 사냥한 시간")
-        put("meso", f"+{fmt_korean(snap['meso'])}" if snap["meso"] else "+0",
-            f"보유 {fmt_korean(snap['meso_last'])}" if snap["meso_last"] is not None else "인벤토리를 열면 읽어요")
         put("frag", f"+{snap['sol_erda']}개",
             f"지금 {snap['frag_last']}개" if snap["frag_last"] is not None else "솔 에르다 창을 찾는 중")
         parts = []
@@ -2009,7 +1935,7 @@ class App:
             self.show_history()
 
     def open_calendar(self):
-        """달력: 날짜마다 얻은 경험치 · 메소 · 조각. 위에는 그 달 합계."""
+        """달력: 날짜마다 얻은 경험치 · 조각 · 사냥 시간. 위에는 그 달 합계."""
         import calendar
         import datetime
         if getattr(self, "cal_win", None) is not None and self.cal_win.winfo_exists():
@@ -2068,7 +1994,7 @@ class App:
             y, m = view["y"], view["m"]
             title.configure(text=f"{y}년 {m}월")
             weeks = calendar.Calendar(firstweekday=0).monthdatescalendar(y, m)
-            sums = {"gained_pct": 0.0, "meso": 0, "sol_erda": 0, "hunt_seconds": 0.0}
+            sums = {"gained_pct": 0.0, "sol_erda": 0, "hunt_seconds": 0.0}
             for i, (box, day, lines) in enumerate(cells):
                 d = weeks[i // 7][i % 7] if i // 7 < len(weeks) else None
                 if i // 7 >= len(weeks):          # 그 달이 5주면 6번째 줄은 숨김
@@ -2082,10 +2008,10 @@ class App:
                         ln.configure(text="")
                     continue
                 rec = record(d) or {}
-                pct, meso, frag = rec.get("gained_pct", 0) or 0, rec.get("meso", 0) or 0, rec.get("sol_erda", 0) or 0
+                pct, frag, secs = rec.get("gained_pct", 0) or 0, rec.get("sol_erda", 0) or 0, rec.get("hunt_seconds", 0) or 0
                 for k in sums:
                     sums[k] += rec.get(k, 0) or 0
-                played = pct or meso or frag or rec.get("hunt_seconds")
+                played = pct or frag or secs
                 is_today = d == today
                 box.configure(fg_color=C["accent_soft"] if is_today else C["card"],
                               border_color=C["accent"] if is_today else C["line"])
@@ -2093,16 +2019,14 @@ class App:
                 day.configure(text=f"{d.day}" + ("  오늘" if is_today else ""),
                               text_color=C["accent_text"] if is_today else
                               ("#E2525C" if wd == 6 else ("#5BB8D6" if wd == 5 else C["text"])))
-                vals = [(f"경험치 +{pct:.2f}%", "#F5D06B"), (f"메소 {fmt_meso_short(meso)}", C["text"]),
-                        (f"조각 {frag}개", "#B9A2FF")] if played else [("", C["sub"])] * 3
+                vals = [(f"경험치 +{pct:.2f}%", "#F5D06B"), (f"조각 {frag}개", "#B9A2FF"),
+                        (f"사냥 {fmt_duration(secs)}", C["text"])] if played else [("", C["sub"])] * 3
                 for ln, (t, col) in zip(lines, vals):
                     ln.configure(text=t if played and t else "", text_color=col)
                 if played:
-                    if not meso:
-                        lines[1].configure(text="메소 -", text_color=C["gray"])
                     if not frag:
-                        lines[2].configure(text="조각 -", text_color=C["gray"])
-            total.configure(text=f"이번 달 합계 · 경험치 +{sums['gained_pct']:.2f}% · 메소 {fmt_meso_short(sums['meso'])}"
+                        lines[1].configure(text="조각 -", text_color=C["gray"])
+            total.configure(text=f"이번 달 합계 · 경험치 +{sums['gained_pct']:.2f}%"
                                  f" · 조각 {sums['sol_erda']}개 · 사냥 {fmt_duration(sums['hunt_seconds'])}")
 
         draw()
@@ -2115,14 +2039,13 @@ class App:
         for i, ((d, rec), cells) in enumerate(zip(self.stats.recent(7), self.hist_rows)):
             dt = datetime.date.fromisoformat(d)
             name = "오늘" if i == 0 else ("어제" if i == 1 else f"{dt.month}/{dt.day} ({days[dt.weekday()]})")
-            played = rec and (rec["hunt_seconds"] or rec["gained_pct"] or rec.get("meso") or rec.get("sol_erda"))
+            played = rec and (rec["hunt_seconds"] or rec["gained_pct"] or rec.get("sol_erda"))
             color = C["text"] if played else C["gray"]
             cells[0].configure(text=name, text_color=C["accent_text"] if i == 0 else color)
             cells[1].configure(text=fmt_duration(rec["hunt_seconds"]) if played else "-", text_color=color)
             cells[2].configure(text=f"+{rec['gained_pct']:.2f}%" if played else "-", text_color=color)
-            meso, frag = (rec.get("meso", 0), rec.get("sol_erda", 0)) if rec else (0, 0)
-            cells[3].configure(text=fmt_meso_short(meso) if meso else "-", text_color=color if meso else C["gray"])
-            cells[4].configure(text=str(frag) if frag else "-", text_color=color if frag else C["gray"])
+            frag = rec.get("sol_erda", 0) if rec else 0
+            cells[3].configure(text=str(frag) if frag else "-", text_color=color if frag else C["gray"])
 
     # ---- 버프 알림 줄
     def build_row(self, parent, f, label, enabled, on_toggle, on_edit, badge=None):
@@ -2688,7 +2611,7 @@ class App:
         cd_icon_seen = None               # 룬 쿨타임 아이콘이 직전에 보였는지 (None = 아직 모름)
         last_cd_check = 0.0
         last_thumb = 0.0
-        loot = {"meso_at": 0.0, "frag_at": 0.0, "meso": None, "frag": None}   # 메소 · 조각: 마지막으로 읽은 값 (두 번 같아야 믿음)
+        loot = {"frag_at": 0.0, "frag": None}   # 조각: 마지막으로 읽은 값 (두 번 같아야 믿음)
         try:
             while self.running:
                 cfg = self.cfg
@@ -2797,9 +2720,8 @@ class App:
                             self.stats.update(*reading)
                             last_read = now
                 if full is not None and full.mean() >= 3:
-                    # 메소: 인벤토리를 잠깐만 열어도 잡히게 1초마다 / 조각: 3초마다. 같은 값이 두 번 연속이면 반영
-                    for key, reader, upd, every in (("meso", read_meso, self.stats.update_meso, 1.0),
-                                                    ("frag", read_fragments, self.stats.update_frag, 3.0)):
+                    # 조각: 3초마다. 같은 값이 두 번 연속이면 반영
+                    for key, reader, upd, every in (("frag", read_fragments, self.stats.update_frag, 3.0),):
                         if now - loot[key + "_at"] < every:
                             continue
                         loot[key + "_at"] = now
@@ -2807,7 +2729,7 @@ class App:
                         if n is not None and n == loot[key]:
                             upd(n)
                         loot[key] = n
-                if band is not None or self.stats.meso_last is not None or self.stats.frag_last is not None:
+                if band is not None or self.stats.frag_last is not None:
                     stats = self.stats.snapshot()
                 last_loop = now
 
