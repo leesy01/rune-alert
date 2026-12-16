@@ -60,7 +60,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.3"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.4"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -113,7 +113,19 @@ DEFAULT_CONFIG = {
     "pip_enabled": False,       # 작은 창(PIP)으로 룬까지 남은 시간 · 부스터 보기
     "pip_pos": None,            # PIP 창 위치 [x, y]
     "rune_used_at": None,       # 마지막으로 룬을 쓴 시각 (앱을 다시 켜도 15분 세기를 이어 간다)
+    "bless_count": None,        # 축복의 룬을 먹은 뒤 푼 일반 룬 수 (None = 아직 모름, 축복의 룬을 먹으면 0부터)
+    "bless_at": None,           # 마지막으로 축복의 룬을 먹은 시각
 }
+
+# 축복의 룬: 일반 룬을 4번 푼 뒤부터 나올 수 있고, 안 나오면 확률이 오르다 8번째에 꼭 나온다 (나무위키 표)
+BLESS_CHANCE = {4: 50, 5: 60, 6: 75}     # {축복 뒤 푼 일반 룬 수: 다음 룬이 축복일 확률 %}, 7 이상 = 100
+
+
+def bless_chance(n):
+    """축복의 룬 뒤 일반 룬을 n번 풀었을 때 다음 룬이 축복일 확률(%). 모르면 None."""
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        return None
+    return 0 if n < 4 else BLESS_CHANCE.get(n, 100)
 
 
 # ---------------------------------------------------------------- 설정
@@ -994,6 +1006,67 @@ def find_rune_cooldown(full):
     return float(np.nan_to_num(res).max()) >= 0.8
 
 
+# ---------------------------------------------------------------- 룬 버프: 일반 룬인지 축복의 룬인지
+# 룬을 풀면 버프창에 룬 버프가 생긴다. 축복의 룬 버프는 무늬가 더 진한 파랑. 가운데는 남은 시간 숫자가 덮으므로
+# 위쪽 무늬로 칸을 찾고, 숫자를 뺀 나머지 색을 실제 게임에서 잡은 두 아이콘과 비교한다.
+
+def _load_rune_buffs():
+    out = {}
+    for kind in ("bless", "normal"):
+        try:
+            c = cv2.imdecode(np.fromfile(str(ASSETS / f"rune_buff_{kind}.png"), np.uint8), cv2.IMREAD_COLOR)
+            ci = c.astype(int)
+            out[kind] = (c[2:11, 2:30].copy(), ci, _icon_text_mask(ci))    # (위쪽 무늬, 32x32 칸 전체, 숫자 자리)
+        except Exception:
+            pass
+    return out
+
+
+def _icon_text_mask(c):
+    """버프 칸에서 남은 시간 숫자(노란 글자 + 검은 테두리) 자리."""
+    d = ((c[..., 0] < 80) & (c[..., 2] > 140) & (c[..., 1] > 120)) | (c.max(axis=2) < 60)
+    return cv2.dilate(d.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+
+
+def _icon_dist(c, cmask, ref):
+    ref_c, ref_mask = ref
+    keep = ~(cmask | ref_mask)
+    return float(np.abs(c - ref_c).sum(axis=2)[keep].mean()) if keep.sum() > 50 else 999.0
+
+
+RUNE_BUFFS = _load_rune_buffs()
+
+
+def find_rune_buff(full):
+    """버프창(화면 오른쪽 위)의 룬 버프: 축복의 룬 버프가 있으면 'bless', 일반 룬 버프만 있으면 'normal', 없으면 None."""
+    if len(RUNE_BUFFS) < 2 or full is None:
+        return None
+    H, W = full.shape[:2]
+    area = full[0:int(H * 0.45), W // 2:]
+    (tb, *cb), (tn, *cn) = RUNE_BUFFS["bless"], RUNE_BUFFS["normal"]
+    if area.shape[0] < 40 or area.shape[1] < 40:
+        return None
+    rb = np.nan_to_num(cv2.matchTemplate(area, tb, cv2.TM_CCOEFF_NORMED))
+    rn = np.nan_to_num(cv2.matchTemplate(area, tn, cv2.TM_CCOEFF_NORMED))
+    m = np.maximum(rb, rn)
+    found = None
+    for _ in range(6):
+        _, v, _, (x, y) = cv2.minMaxLoc(m)
+        if v < 0.8:
+            break
+        m[max(0, y - 12):y + 12, max(0, x - 12):x + 12] = -1
+        if x < 2 or y < 2:
+            continue
+        c = area[y - 2:y + 30, x - 2:x + 30].astype(int)
+        if c.shape != (32, 32, 3):
+            continue
+        cm = _icon_text_mask(c)
+        if _icon_dist(c, cm, cb) < _icon_dist(c, cm, cn) * 0.7:      # 축복 쪽에 확실히 더 가까울 때만 (잡은 화면: 축복 ≤ 0.64, 일반 ≥ 0.75)
+            return "bless"
+        found = "normal"
+    return found
+
+
 # ---------------------------------------------------------------- 솔 에르다 조각 (Windows 글자 인식)
 # 화면 아래 솔 에르다 창의 오른쪽 숫자를 읽는다.
 
@@ -1488,6 +1561,22 @@ class PipWindow:
         self.boost_val = ctk.CTkLabel(self.boost_box, text="--", font=f(15, True), text_color=C["sub"])
         self.boost_val.pack(side="right", padx=10)
 
+        # 축복의 룬: 일반 룬을 몇 번 더 풀어야 하는지 (오른쪽 클릭으로 직접 맞추기)
+        self.boost_box.pack_configure(pady=(0, 6))
+        self.bless_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=10)
+        self.bless_box.pack(fill="x", padx=10, pady=(0, 10))
+        try:
+            pil = Image.open(ASSETS / "icon_bless.png").convert("RGBA")
+            limg = ctk.CTkImage(light_image=pil, size=(22, 22))
+        except Exception:
+            limg = None
+        ctk.CTkLabel(self.bless_box, text=" 축복의 룬", image=limg, compound="left",
+                     font=f(12, True), text_color=C["text"]).pack(side="left", padx=(8, 0), pady=6)
+        self.bless_val = ctk.CTkLabel(self.bless_box, text="--", font=f(15, True), text_color=C["sub"])
+        self.bless_val.pack(side="right", padx=10)
+        for wdg in self.all_widgets(self.bless_box):
+            wdg.bind("<Button-3>", lambda e: app.set_bless_count(), add="+")
+
         for wdg in self.all_widgets(win):
             if wdg not in (close, used) and wdg.master not in (close, used):
                 wdg.bind("<ButtonPress-1>", self.on_press, add="+")
@@ -1592,6 +1681,18 @@ class PipWindow:
         else:
             big, sub, color = "곧 떠요", "룬 기다리는 중", C["mint"]
             bar, bar_color = 1.0, C["mint"]
+        # --- 축복의 룬: 몇 번 남았는지
+        n = self.app.cfg.get("bless_count")
+        p = bless_chance(n)
+        if p is None:
+            btext, bcolor = "모름", C["gray"]          # 오른쪽 클릭해서 입력, 또는 축복의 룬을 먹으면 0부터
+        elif p == 0:
+            btext, bcolor = f"{4 - n}번 남음", C["text"]
+        elif p < 100:
+            btext, bcolor = f"확률 {p}%", "#B9A2FF"
+        else:
+            btext, bcolor = "다음 룬!", "#B9A2FF"
+        set_w(self.bless_val, text=btext, text_color=bcolor)
         set_w(self.rune_big, text=big, text_color=color)
         set_w(self.rune_sub, text=sub)
         set_w(self.rune_bar, progress_color=bar_color)
@@ -2717,6 +2818,8 @@ class App:
         last_cd_check = 0.0
         last_thumb = 0.0
         loot = {"frag_at": 0.0, "frag": None}   # 조각: 마지막으로 읽은 값 (두 번 같아야 믿음)
+        # 룬을 쓰면 25초 동안 1초마다 버프창을 보고 일반 룬인지 축복의 룬인지 센다
+        bw = {"used": self.cfg.get("rune_used_at"), "until": 0.0, "next": 0.0, "bless": 0, "normal": 0}
         try:
             while self.running and gen == self.watch_gen:
                 try:
@@ -2840,6 +2943,25 @@ class App:
                         stats = self.stats.snapshot()
                     last_loop = now
 
+                    # --- 룬을 썼으면: 일반 룬인지 축복의 룬인지
+                    used = cfg.get("rune_used_at")
+                    if used and used != bw["used"]:
+                        bw.update(used=used, until=now + 25, next=0.0, bless=0, normal=0)
+                    if bw["until"]:
+                        if now < bw["until"]:
+                            if bright and now >= bw["next"]:
+                                bw["next"] = now + 1.0
+                                k = find_rune_buff(ui)
+                                if k:
+                                    bw[k] += 1
+                                if bw["bless"] >= 2:
+                                    bw["until"] = 0.0
+                                    self.root.after(0, lambda: self.rune_counted("bless"))
+                        else:
+                            bw["until"] = 0.0
+                            if bw["normal"] >= 2 or cd_icon_seen:     # 버프창이 안 보여도 쿨타임 아이콘이 있으면 일반 룬
+                                self.root.after(0, lambda: self.rune_counted("normal"))
+
                     # --- 비약·부스터: 버프창에서 아이콘을 찾고, 노란 시간 글자가 설정한 시점 이하가 되면 알림
                     potion = {}
                     if bright and now - last_potion_find > 2.0:
@@ -2915,6 +3037,24 @@ class App:
         if boost["secs"] is None or now - boost["seen"] > 3:
             return False, None
         return True, max(0, round(boost["secs"] - (now - boost["at"])))
+
+    def rune_counted(self, kind):
+        """룬 하나를 다 풀었다: 축복의 룬이면 0부터 다시, 일반 룬이면 하나 더."""
+        if kind == "bless":
+            self.cfg["bless_count"], self.cfg["bless_at"] = 0, time.time()
+        elif bless_chance(self.cfg.get("bless_count")) is not None:
+            self.cfg["bless_count"] += 1
+        save_config(self.cfg)
+
+    def set_bless_count(self):
+        """PIP 의 축복 줄을 오른쪽 클릭: 축복의 룬 뒤로 일반 룬을 몇 번 풀었는지 직접 맞춘다."""
+        from tkinter import simpledialog
+        n = simpledialog.askinteger("축복의 룬", "마지막 축복의 룬 뒤로 일반 룬을 몇 번 풀었나요?\n"
+                                    "(모르면 취소 — 다음 축복의 룬을 먹으면 저절로 0부터 세요)",
+                                    parent=self.pip.win if self.pip else self.root, minvalue=0, maxvalue=20)
+        if n is not None:
+            self.cfg["bless_count"] = n
+            save_config(self.cfg)
 
     def mark_rune_used(self, at=None):
         """룬을 썼다: 지금부터 15분 세기. at=False 면 세기 취소."""
