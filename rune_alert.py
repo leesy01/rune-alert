@@ -60,7 +60,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.4"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.5"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -126,6 +126,50 @@ def bless_chance(n):
     if not isinstance(n, int) or isinstance(n, bool) or n < 0:
         return None
     return 0 if n < 4 else BLESS_CHANCE.get(n, 100)
+
+
+# ---------------------------------------------------------------- 시작 프로그램 (Windows 를 켜면 같이 켜기)
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "RuneAlert"
+STARTUP_ARG = "--startup"       # 이걸 달고 켜지면 창 없이 트레이로 조용히 시작
+
+
+def startup_command():
+    """시작 프로그램에 넣을 명령: exe 면 exe, 소스면 pythonw 로 rune_alert.py."""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}" {STARTUP_ARG}'
+    exe = Path(sys.executable).resolve()
+    pyw = exe.with_name("pythonw.exe")
+    return f'"{pyw if pyw.exists() else exe}" "{Path(__file__).resolve()}" {STARTUP_ARG}'
+
+
+def get_startup():
+    """시작 프로그램에 등록돼 있는지 (레지스트리 HKCU Run)."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, RUN_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def set_startup(on):
+    """시작 프로그램 등록/해제. 성공하면 True."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        log_error("set_startup")
+        return False
 
 
 # ---------------------------------------------------------------- 설정
@@ -334,8 +378,10 @@ def find_window_by_exe(exe, title=None):
 # ---------------------------------------------------------------- 미니맵 / 룬 감지
 
 def border_mask(img_bgr, color, tol=4):
-    diff = np.abs(img_bgr.astype(np.int16) - np.array(color, np.int16))
-    return (diff.max(axis=2) <= tol).astype(np.uint8)
+    """세 색 모두 color 와 tol 이내인 픽셀 = 1 (inRange 가 같은 계산을 훨씬 빨리 한다)."""
+    c = np.array(color, int)
+    lo, hi = np.clip(c - tol, 0, 255).astype(np.uint8), np.clip(c + tol, 0, 255).astype(np.uint8)
+    return cv2.inRange(img_bgr, lo, hi) // 255
 
 
 def find_minimap(img_bgr, cfg):
@@ -788,7 +834,7 @@ def find_potions(full, only=None):
     H, W = full.shape[:2]
     y0, x0 = 0, W // 2
     area = full[y0:int(H * 0.45), x0:]
-    feats = _hue_sat(area)
+    feats = None                       # 색으로 찾는 비약이 있을 때만 만든다
     found = []
     for kind, p in POTIONS.items():
         if p.get("tmpl") is None or (only is not None and kind not in only):
@@ -796,6 +842,8 @@ def find_potions(full, only=None):
         if p.get("shape"):
             res, dx = np.nan_to_num(cv2.matchTemplate(area, p["tmpl"], cv2.TM_CCOEFF_NORMED)), 11
         else:
+            if feats is None:
+                feats = _hue_sat(area)
             res, dx = np.nan_to_num(cv2.matchTemplate(feats, p["tmpl"], cv2.TM_CCORR_NORMED, mask=p["mask"])), 0
         while True:
             y, x = np.unravel_index(res.argmax(), res.shape)
@@ -953,7 +1001,7 @@ def find_booster(full):
                 found = (x + ax, y + ay)
     if found is None:
         now = time.time()
-        if now - seen["full_search"] < 1.0:         # 없을 때 화면 전체 검색은 1초에 한 번
+        if now - seen["full_search"] < 2.0:         # 없을 때 화면 전체 검색은 2초에 한 번
             return False, None
         seen["full_search"] = now
         _, v, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(area, BOOSTER_LABEL, cv2.TM_CCOEFF_NORMED))
@@ -1288,8 +1336,15 @@ class WindowStream:
             if self.stopping:
                 control.stop()
                 return
-            self.frame = frame.frame_buffer[:, :, :3].copy()
-            self.frame_time = time.time()
+            now = time.time()
+            if now - self.frame_time < 0.3:         # 감시는 0.4초마다 보므로 그 사이 화면은 복사하지 않는다
+                return
+            buf = frame.frame_buffer
+            try:
+                self.frame = cv2.cvtColor(buf, cv2.COLOR_BGRA2BGR)
+            except cv2.error:
+                self.frame = buf[:, :, :3].copy()
+            self.frame_time = now
 
         @cap.event
         def on_closed():
@@ -1795,6 +1850,12 @@ class App:
                                      command=self.toggle_pip)
         self.pip_btn.pack(side="right", padx=(0, 8))
         self.refresh_pip_btn()
+        self.startup_btn = ctk.CTkButton(head, text="자동 실행", width=84, height=34, corner_radius=17,
+                                         font=f(12, True), command=self.toggle_startup)
+        self.startup_btn.pack(side="right", padx=(0, 8))
+        if get_startup():
+            set_startup(True)          # 폴더를 옮겼어도 지금 위치로 다시 적어 둔다
+        self.refresh_startup_btn()
 
         # --- 감시할 화면
         card = self.card(self.left)
@@ -1950,6 +2011,9 @@ class App:
         self.refresh_sources()
         if self.cfg.get("pip_enabled"):
             self.root.after(400, lambda: self.toggle_pip(True))
+        if STARTUP_ARG in sys.argv and self.tray is not None:   # Windows 와 같이 켜질 땐 창 없이 트레이로
+            self.tray_hint_shown = True
+            self.root.withdraw()
         if self.cfg.get("auto_start", True):        # 마을에선 안 울리니 켜자마자 감시
             self.set_state("search", "곧 감시를 시작해요…")
             self.root.after(1000, lambda: None if self.running else self.start())
@@ -2876,7 +2940,7 @@ class App:
                             preview = (mm, blobs)
 
                     # --- 룬 쿨타임 아이콘: 없던 아이콘이 새로 생기면 방금 룬을 쓴 것 (미니맵을 놓쳤을 때 대비)
-                    if cfg["rune_enabled"] and bright and now - last_cd_check >= 1.0:
+                    if cfg["rune_enabled"] and bright and now - last_cd_check >= 2.0:   # 미니맵을 놓쳤을 때 대비라 2초면 충분
                         last_cd_check = now
                         seen = find_rune_cooldown(ui)
                         used = cfg.get("rune_used_at")
@@ -3061,6 +3125,31 @@ class App:
         self.cfg["rune_used_at"] = None if at is False else (at or time.time())
         save_config(self.cfg)
 
+    # ---- 시작 프로그램
+    def refresh_startup_btn(self):
+        on = get_startup()
+        self.startup_btn.configure(fg_color=C["accent"] if on else C["accent_soft"],
+                                   hover_color=C["accent_hover"] if on else C["accent_hover_soft"],
+                                   text_color="#FFFFFF" if on else C["accent_text"])
+
+    def toggle_startup(self):
+        on = not get_startup()
+        if not set_startup(on):
+            from tkinter import messagebox
+            messagebox.showerror("룬 알리미", "시작 프로그램 설정을 바꾸지 못했어요.", parent=self.root)
+        self.refresh_startup_btn()
+        if self.tray is not None:
+            try:
+                self.tray.update_menu()
+            except Exception:
+                pass
+        if self.root.state() == "withdrawn" and self.tray is not None:
+            try:
+                self.tray.notify("Windows 를 켜면 룬 알리미도 같이 켜져요." if on
+                                 else "이제 Windows 를 켜도 자동으로 켜지지 않아요.", "룬 알리미")
+            except Exception:
+                pass
+
     # ---- PIP: 게임 위에 떠 있는 작은 창
     def refresh_pip_btn(self):
         on = self.pip is not None
@@ -3090,6 +3179,8 @@ class App:
         menu = pystray.Menu(
             pystray.MenuItem("열기", lambda: self.root.after(0, self.show_window), default=True),
             pystray.MenuItem("PIP 창 켜기/끄기", lambda: self.root.after(0, self.toggle_pip)),
+            pystray.MenuItem("Windows 시작 시 자동 실행", lambda: self.root.after(0, self.toggle_startup),
+                             checked=lambda item: get_startup()),
             pystray.MenuItem("끝내기", lambda: self.root.after(0, self.on_close)))
         self.tray = pystray.Icon("RuneAlert", img, "룬 알리미", menu)
         self.tray.run_detached()
