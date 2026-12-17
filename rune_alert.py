@@ -60,12 +60,60 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.6"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.7"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
 DATA_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
 ERROR_LOG = DATA_DIR / "errors.txt"     # 감시 중 난 오류 (창 없이 켜면 오류가 화면에 안 보여서)
+APP_ICON = APP_DIR / "icon.ico"
+
+
+def _use_app_icon(win):
+    """customtkinter 는 창마다 0.2초 뒤 자기 파란 아이콘을 붙인다 → 모든 창(PIP·설정 창 포함)에 앱 아이콘을 붙이게 바꿈.
+    창이 여럿이면 작업 표시줄은 한 버튼으로 묶고 그중 한 창의 아이콘을 보여 줘서, 하나라도 빠지면 파란 네모가 나옴."""
+    try:
+        if APP_ICON.exists():
+            win.iconbitmap(str(APP_ICON))
+    except Exception:
+        pass
+
+
+ctk.CTk._windows_set_titlebar_icon = _use_app_icon
+ctk.CTkToplevel._windows_set_titlebar_icon = _use_app_icon
+
+
+class _PropVariant(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort), ("r3", ctypes.c_ushort),
+                ("ptr", ctypes.c_void_p), ("pad", ctypes.c_void_p)]
+
+
+class _PropKey(ctypes.Structure):
+    _fields_ = [("fmtid", ctypes.c_byte * 16), ("pid", ctypes.c_ulong)]
+
+
+def set_taskbar_identity(hwnd, name, icon, command):
+    """작업 표시줄 버튼 이름(기본은 "Python")·아이콘을 창 속성으로 지정 (IPropertyStore, comtypes 없이 vtable 직접 호출)."""
+    try:
+        import uuid
+        shell32, ole32 = ctypes.windll.shell32, ctypes.windll.ole32
+        iid = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99").bytes_le)
+        store = ctypes.c_void_p()
+        if shell32.SHGetPropertyStoreForWindow(wt.HWND(hwnd), ctypes.byref(iid), ctypes.byref(store)) != 0:
+            return
+        vtbl = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        set_value = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_PropKey), ctypes.POINTER(_PropVariant))(vtbl[6])
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+        fmtid = uuid.UUID("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3").bytes_le      # PKEY_AppUserModel_*
+        keep = []
+        for pid, text in ((5, "RuneAlert.App"), (2, command), (3, f"{icon},0"), (4, name)):   # ID · RelaunchCommand · Icon · DisplayName
+            key = _PropKey((ctypes.c_byte * 16).from_buffer_copy(fmtid), pid)
+            buf = ctypes.create_unicode_buffer(text)
+            keep.append(buf)
+            set_value(store, ctypes.byref(key), ctypes.byref(_PropVariant(31, 0, 0, 0, ctypes.cast(buf, ctypes.c_void_p))))  # VT_LPWSTR
+        release(store)
+    except Exception:
+        pass
 
 
 def log_error(where):
@@ -2030,9 +2078,20 @@ class App:
         self.tray = None
         self.tray_hint_shown = False
         self.start_tray()
-        icon = APP_DIR / "icon.ico"
-        if icon.exists():   # customtkinter 가 기본 아이콘을 늦게 덮어써서 조금 뒤에 설정
-            self.root.after(300, lambda: self.root.iconbitmap(str(icon)))
+        _use_app_icon(self.root)
+        if APP_ICON.exists():
+            if getattr(sys, "frozen", False):
+                cmd = f'"{Path(sys.executable).resolve()}"'
+            else:
+                cmd = f'"{Path(sys.executable).resolve()}" "{Path(__file__).resolve()}"'
+
+            def identity(_e=None):              # 바깥 창(작업 표시줄 버튼 주인)은 처음 보일 때 생겨서 그때 한 번
+                hwnd = user32.GetParent(self.root.winfo_id())
+                if hwnd and not getattr(self, "_identity_set", False):
+                    self._identity_set = True
+                    set_taskbar_identity(hwnd, "룬 알리미", str(APP_ICON), cmd)
+            self.root.bind("<Map>", identity, add="+")
+            self.root.after(500, identity)
         self.set_state("idle", "‘감시 시작’을 누르면 미니맵을 찾아 지켜볼게요.")
         self.set_exp("idle", "감시를 시작하면 경험치가 오르는지 볼게요")
         self.fit_on_screen()
