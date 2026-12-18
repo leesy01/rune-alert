@@ -60,7 +60,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.7"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.8"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -634,13 +634,14 @@ class HuntStats:
     """오늘 사냥 기록: 얻은 경험치, 사냥한 시간. 자정(24:00)에 초기화된다."""
 
     FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda",
-              "frag_last")
+              "frag_last", "main_need")
 
     def __init__(self):
         self.history = {}
         self.frag_last = None       # 마지막으로 읽은 조각 수 (날이 바뀌어도 이어서 쓴다)
         self.frag_drop, self.frag_drop_val = 0, None
-        self.bad_ratio = 0              # 경험치·% 비율이 연달아 안 맞은 횟수
+        self.main_need = None           # 본캐의 필요 경험치 (날이 바뀌어도 이어서 씀 — 부캐로 하루를 시작해도 본캐만 세게)
+        self.cand = None                # 본캐와 다른 캐릭으로 보이는 마지막 값 (두 번 연달아 같아야 믿음)
         try:
             self.history = clean_history(json.loads(HISTORY_PATH.read_text(encoding="utf-8")))
         except Exception:
@@ -669,7 +670,7 @@ class HuntStats:
             for k in list(d):                   # 숫자여야 할 칸에 이상한 값이 있으면 버린다
                 if k in HISTORY_KEYS and not _num(d[k]):
                     del d[k]
-                elif k == "frag_last" and d[k] is not None and not _num(d[k]):
+                elif k in ("frag_last", "main_need") and d[k] is not None and not _num(d[k]):
                     del d[k]
                 elif k == "last" and d[k] is not None and not (isinstance(d[k], list) and len(d[k]) == 2
                                                                 and all(_num(x) for x in d[k])):
@@ -679,6 +680,7 @@ class HuntStats:
                 self.history[d["date"]] = {k: d.get(k, 0) for k in HISTORY_KEYS}   # 앱을 끈 채 날이 바뀜
                 self.save_history()
                 self.frag_last = d.get("frag_last")
+                self.main_need = d.get("main_need")
             if d.get("date") == today_str():
                 for k in self.FIELDS:
                     if k in d:
@@ -736,29 +738,48 @@ class HuntStats:
             self.sol_erda += n - self.frag_last
         self.frag_last = n
 
+    @staticmethod
+    def _same_need(n1, p1, n2, p2):
+        """필요 경험치(= 경험치 ÷ %)가 같은지 = 같은 캐릭·같은 레벨인지. %가 작을수록 반올림 오차가 커서 너그럽게."""
+        return abs(n1 / n2 - 1) <= 0.002 + 0.0006 / p1 + 0.0006 / p2
+
     def update(self, exp, pct):
-        if self.last is None:
-            self.last = (exp, pct)
+        """경험치 읽은 값. 본캐(지금까지 본 캐릭 중 필요 경험치가 가장 큰 = 레벨이 가장 높은 캐릭)만 센다.
+        부캐로 바꾸면 그 캐릭 경험치는 세지 않고, 본캐로 돌아오면 이어서 센다
+        (예전엔 캐릭을 바꾸면 레벨업으로 치거나 부캐의 %를 더해서 하루 +864% 같은 값이 나왔다)."""
+        if pct <= 0:                                     # 0.000% 는 필요 경험치를 못 구함 → 다음 값을 기다림
             return
-        last_exp, last_pct = self.last
-        if pct + 30 < last_pct:                          # 레벨업: 99% → 0%
-            need = last_exp / (last_pct / 100) if last_pct > 0 else 0
-            self.gained_pct += (100 - last_pct) + pct
-            self.gained_exp += int(max(0, need - last_exp)) + exp
-            self.levels += 1
-        elif last_pct >= 1 and pct >= 1 and abs((exp / pct) / (last_exp / last_pct) - 1) > 0.002:
-            # 경험치와 % 비율이 안 맞음 = 숫자 하나를 잘못 읽음 (큰 화면에서 가끔).
-            # 3번 연달아 안 맞으면 지난번 값이 틀렸던 것 → 지금 값부터 다시 센다
-            self.bad_ratio += 1
-            if self.bad_ratio >= 3:
-                self.last, self.bad_ratio = (exp, pct), 0
+        need = exp * 100 / pct                           # 이 캐릭·레벨의 필요 경험치
+        if self.last is not None:
+            last_exp, last_pct = self.last
+            last_need = last_exp * 100 / last_pct
+            same = self._same_need(need, pct, last_need, last_pct)
+            if pct + 30 < last_pct and not same and last_need * 0.99 <= need <= last_need * 3:
+                # 레벨업: 99% → 0%, 필요 경험치는 늘어난다 (%가 0.0xx 면 오차가 커서 살짝 줄어 보일 수도 있음)
+                self.gained_pct += (100 - last_pct) + pct
+                self.gained_exp += int(max(0, last_need - last_exp)) + exp
+                self.levels += 1
+                self.last, self.main_need, self.cand = (exp, pct), need, None
+                return
+            if same:
+                if last_pct <= pct < last_pct + 5 and exp >= last_exp:
+                    self.gained_pct += pct - last_pct
+                    self.gained_exp += exp - last_exp
+                    self.last, self.main_need, self.cand = (exp, pct), need, None
+                return                                   # 줄었거나 너무 튄 값 → 무시
+        elif self.main_need and abs(need / self.main_need - 1) <= 0.002 + 0.0012 / pct:
+            self.last, self.cand = (exp, pct), None      # 새 날 첫 값이 어제 본캐와 같은 캐릭 → 바로 이어서
             return
-        elif last_pct <= pct < last_pct + 5 and exp >= last_exp:
-            self.gained_pct += pct - last_pct
-            self.gained_exp += exp - last_exp
-        else:                                            # 잘못 읽었거나 이상한 값 → 무시
+        # 다른 캐릭(또는 처음 본 값, 잘못 읽은 값): 두 번 연달아 같은 캐릭으로 읽혀야 믿는다
+        c = self.cand
+        self.cand = (exp, pct, need)
+        if c is None or not self._same_need(need, pct, c[2], c[1]):
             return
-        self.last, self.bad_ratio = (exp, pct), 0
+        main = self.main_need or (self.last[0] * 100 / self.last[1] if self.last else None)
+        if main is None or need >= main * (1 - 0.002 - 0.0006 / pct):
+            # 본캐(처음 보거나, 앱을 끈 사이 레벨업했거나, 더 높은 캐릭) → 여기서부터 센다 (이 값까지는 안 더함)
+            self.last, self.main_need, self.cand = (exp, pct), need, None
+        # 더 낮은 캐릭 = 부캐 → 무시. 본캐로 돌아오면 self.last 와 이어진다
 
     def snapshot(self):
         return {"pct": self.last[1] if self.last else None, "gained_pct": self.gained_pct,
@@ -2243,6 +2264,7 @@ class App:
     def reset_stats(self):
         self.hist_shown = 0.0
         self.stats.reset()
+        self.stats.main_need = None         # 초기화하면 본캐도 다시 정한다 (본캐를 바꿨을 때)
         self.stats.save()
         self.show_stats(None)
 
