@@ -1147,18 +1147,30 @@ def _load_rune_cd():
 
 
 RUNE_CD_TMPL = _load_rune_cd()
+_RUNE_CD_AT = {"at": None, "shape": None}     # 마지막으로 찾은 쿨타임 아이콘 자리
 
 
 def find_rune_cooldown(full):
-    """버프창(화면 오른쪽 위)에 룬 쿨타임 아이콘이 있으면 True."""
+    """버프창(화면 오른쪽 위)에 룬 쿨타임 아이콘이 있으면 True.
+    지난번 자리에 그대로 있으면 거기만 보고 끝 (전체 찾기 ~10ms → ~0.1ms), 없으면 전체를 찾는다."""
     if RUNE_CD_TMPL is None or full is None:
         return False
     H, W = full.shape[:2]
     area = full[0:int(H * 0.45), W // 2:]
     if area.shape[0] < 40 or area.shape[1] < 40:
         return False
-    res = cv2.matchTemplate(area, RUNE_CD_TMPL, cv2.TM_CCOEFF_NORMED)
-    return float(np.nan_to_num(res).max()) >= 0.8
+    th, tw = RUNE_CD_TMPL.shape[:2]
+    seen = _RUNE_CD_AT
+    if seen["at"] is not None and seen["shape"] == area.shape:
+        x, y = seen["at"]
+        near = area[max(0, y - 2):y + th + 2, max(0, x - 2):x + tw + 2]
+        if near.shape[0] >= th and near.shape[1] >= tw and \
+                float(np.nan_to_num(cv2.matchTemplate(near, RUNE_CD_TMPL, cv2.TM_CCOEFF_NORMED)).max()) >= 0.8:
+            return True
+    res = np.nan_to_num(cv2.matchTemplate(area, RUNE_CD_TMPL, cv2.TM_CCOEFF_NORMED))
+    _, v, _, at = cv2.minMaxLoc(res)
+    seen["at"], seen["shape"] = (at if v >= 0.8 else None), area.shape
+    return v >= 0.8
 
 
 # ---------------------------------------------------------------- 룬 버프: 일반 룬인지 축복의 룬인지
@@ -2692,17 +2704,24 @@ class App:
             self.refresh_potion_settings(kind)
             icons = d["icons"][:5]
             sig = tuple(ic.tobytes() for ic in icons)
-            if w.get("icon_sig") != sig:
+            old = w.get("icon_sig")
+            if old != sig:
                 w["icon_sig"] = sig
-                for lb in w["icons"]:
-                    lb.pack_forget()
-                w["name"].pack_forget()
-                if icons:
-                    for lb, ic in zip(w["icons"], icons):
-                        lb.configure(image=self.potion_icon_image(kind, ic))
-                        lb.pack(side="left", padx=(0, 6))
+                if icons and old and len(old) == len(sig):
+                    # 아이콘 수가 같으면 (시간 숫자만 바뀜) 떼었다 붙이지 않고 바뀐 그림만 바꾼다
+                    for lb, ic, a, b in zip(w["icons"], icons, old, sig):
+                        if a != b:
+                            lb.configure(image=self.potion_icon_image(kind, ic))
                 else:
-                    self.default_potion_icons(kind)
+                    for lb in w["icons"]:
+                        lb.pack_forget()
+                    w["name"].pack_forget()
+                    if icons:
+                        for lb, ic in zip(w["icons"], icons):
+                            lb.configure(image=self.potion_icon_image(kind, ic))
+                            lb.pack(side="left", padx=(0, 6))
+                    else:
+                        self.default_potion_icons(kind)
             secs = d["secs"]
             if not ps["enabled"] or not d.get("active", bool(icons)):
                 set_w(w["until"], text="--")
