@@ -1044,7 +1044,22 @@ def _read_buff_text_scaled(icon):
 BUFF_FONT_BOX = [(ch, _bbox(v)) for ch, vs in BUFF_DIGITS.items() for v in vs]
 
 
+_BUFF_SECS_MEMO = {}
+
+
 def read_buff_seconds(icon):
+    """read_buff_seconds_raw 와 같은 답. 숫자는 1초에 한 번만 바뀌어 같은 그림을 여러 번 읽으므로
+    그림(바이트)이 똑같으면 지난 답을 그대로 쓴다 (같은 그림 → 항상 같은 답이라 결과는 그대로)."""
+    key = (icon.shape, icon.tobytes())
+    memo = _BUFF_SECS_MEMO
+    if key not in memo:
+        if len(memo) > 64:
+            memo.clear()
+        memo[key] = read_buff_seconds_raw(icon)
+    return memo[key]
+
+
+def read_buff_seconds_raw(icon):
     """버프 아이콘 가운데 노란 시간 글자('1:57', '47')를 초로. 없거나 못 읽으면 None."""
     if not BUFF_DIGITS:
         return None
