@@ -61,7 +61,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.0"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.1"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
