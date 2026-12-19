@@ -28,6 +28,7 @@ from pathlib import Path
 
 import customtkinter as ctk
 from share_dialog import ShareDialog, fit, window_thumbnail
+from character_window import CharacterWindow, portrait_summary
 import cv2
 cv2.setNumThreads(1)
 import mss
@@ -162,6 +163,8 @@ DEFAULT_CONFIG = {
     "pip_pos": None,            # PIP 창 위치 [x, y]
     "pip_size": "normal",       # PIP 크기 (PIP_SCALES)
     "pip_alpha": "normal",      # PIP 투명도 (PIP_ALPHAS)
+    "nexon_character": "",      # 내 캐릭터 창에서 고른 캐릭터 (넥슨 오픈 API)
+    "nexon_world": None,        # 내 캐릭터 창 서버 고르기: None = 지금 캐릭터의 서버, "" = 전체
     "rune_used_at": None,       # 마지막으로 룬을 쓴 시각 (앱을 다시 켜도 15분 세기를 이어 간다)
     "bless_count": None,        # 축복의 룬을 먹은 뒤 푼 일반 룬 수 (None = 아직 모름, 축복의 룬을 먹으면 0부터)
     "bless_at": None,           # 마지막으로 축복의 룬을 먹은 시각
@@ -1970,9 +1973,13 @@ class App:
         self.pip_btn.pack(side="right", padx=(0, 8))
         self.refresh_pip_btn()
         self.settings_win, self.settings_ui = None, {}
+        self.char_win = None
         ctk.CTkButton(head, text="⚙ 설정", width=72, height=34, corner_radius=17, font=f(12, True),
                       fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
                       command=self.open_settings).pack(side="right", padx=(0, 8))
+        ctk.CTkButton(head, text="내 캐릭터", width=84, height=34, corner_radius=17, font=f(12, True),
+                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
+                      command=self.open_character).pack(side="right", padx=(0, 8))
         if get_startup():
             set_startup(True)          # 폴더를 옮겼어도 지금 위치로 다시 적어 둔다
 
@@ -2026,6 +2033,23 @@ class App:
 
         # --- 사냥 기록
         card = self.card(self.mid)
+        # 왼쪽: 고른 캐릭터 큰 사진 (누르면 내 캐릭터 창)
+        pf = ctk.CTkFrame(card, fg_color=C["field"], corner_radius=12, width=132, height=138)
+        pf.pack(side="left", fill="y", padx=(10, 0), pady=10)
+        pf.pack_propagate(False)
+        self.portrait_img = ctk.CTkLabel(pf, text="", width=86, height=86)
+        self.portrait_img.pack(pady=(6, 0))
+        self.portrait_name = ctk.CTkLabel(pf, text="내 캐릭터", font=f(12, True), text_color=C["text"], height=18)
+        self.portrait_name.pack()
+        self.portrait_level = ctk.CTkLabel(pf, text="눌러서 연결", font=f(10), text_color=C["sub"], height=16)
+        self.portrait_level.pack(pady=(0, 6))
+        for w in (pf, self.portrait_img, self.portrait_name, self.portrait_level):
+            w.bind("<Button-1>", lambda e: self.open_character())
+            w.configure(cursor="hand2")
+        self.portrait_ctk = None
+        rbox = ctk.CTkFrame(card, fg_color="transparent")
+        rbox.pack(side="left", fill="both", expand=True, padx=(0, 6), pady=4)   # 카드 둥근 모서리를 덮지 않게
+        card = rbox
         hrow = ctk.CTkFrame(card, fg_color="transparent")
         hrow.pack(fill="x", padx=14, pady=(10, 2))
         self.record_title = ctk.CTkLabel(hrow, text="오늘 사냥 기록", font=f(12, True), text_color=C["text"])
@@ -2039,6 +2063,7 @@ class App:
         grid.pack(fill="x", padx=14, pady=(2, 10))
         grid.grid_columnconfigure((0, 1, 2), weight=1, uniform="c")
         self.stat_values = {}
+        self.update_portrait()
         for i, (key, name) in enumerate([("gain", "얻은 경험치"), ("time", "사냥 시간"),
                                          ("frag", "솔 에르다 조각")]):
             cell = ctk.CTkFrame(grid, fg_color=C["field"], corner_radius=10)
@@ -3327,6 +3352,36 @@ class App:
                       fg_color=C["accent"], hover_color=C["accent_hover"], command=dlg.destroy).pack(side="right")
         self.sync_settings()
         dlg.after(50, lambda: (dlg.lift(), dlg.focus_force()))
+
+    def open_character(self):
+        """내 캐릭터 창 (넥슨 오픈 API 성장 기록)."""
+        if self.char_win is not None and self.char_win.exists():
+            self.char_win.lift()
+            return
+
+        def hunt_history():
+            h = dict(self.stats.history)
+            h[today_str()] = self.stats.snapshot()
+            return h
+        self.char_win = CharacterWindow(self, C, FONT, DATA_DIR, hunt_history, lambda: save_config(self.cfg),
+                                        on_change=self.update_portrait)
+
+    def update_portrait(self):
+        """사냥 기록 칸 왼쪽 큰 캐릭터 사진 · 이름 · 레벨 (내 캐릭터 창에서 받아 둔 기록)."""
+        name = self.cfg.get("nexon_character", "")
+        text, img = portrait_summary(DATA_DIR, name)
+        if not text:
+            self.portrait_img.configure(image=None, text="👤", font=ctk.CTkFont(FONT, 40))
+            self.portrait_name.configure(text="내 캐릭터")
+            self.portrait_level.configure(text="눌러서 연결")
+            return
+        if img is not None:
+            big = img.resize((192, 192), Image.NEAREST)        # 도트 그림이라 뭉개지지 않게
+            self.portrait_ctk = ctk.CTkImage(big, size=(86, 86))
+            self.portrait_img.configure(image=self.portrait_ctk, text="")
+        lv = text.split(" · ", 1)[1] if " · " in text else ""
+        self.portrait_name.configure(text=name if len(name) <= 8 else name[:7] + "…")
+        self.portrait_level.configure(text=lv)
 
     def sync_settings(self):
         """설정 창이 열려 있으면 스위치를 지금 상태에 맞춘다 (트레이 · PIP 버튼으로 바꿨을 때)."""

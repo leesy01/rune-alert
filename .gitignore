@@ -5,6 +5,11 @@ today.json
 config.json
 history.json
 errors.txt
+# 내 캐릭터 (넥슨 오픈 API 키 · 받은 기록 · 캐릭터 그림)
+nexon_api_key.txt
+nexon_api_key.txt.bak
+nexon_growth.json
+nexon_images/
 
 # exe 만들 때 생기는 것
 build/
