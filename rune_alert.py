@@ -60,7 +60,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.8"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.1.9"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -268,6 +268,10 @@ SOUND_NAMES = {             # sounds 폴더의 파일 → 목록에 보일 이�
     "dingdong": "딩동",
     "chime": "띠링 띠링",
     "voice_robot": "기계 목소리 (룬이 생성되었습니다)",
+    "faaah": "faaah",
+    "bryy": "브리",
+    "unayaha": "우나야하",
+    "wula": "울라",
 }
 
 
@@ -941,6 +945,32 @@ def find_potions(full, only=None):
             if sure or (_buff_slot(full, ax, ay) and (_buff_slot(full, ax - 32, ay, True) or _buff_slot(full, ax + 32, ay, True))):
                 found.append((kind, int(ax), int(ay)))
     return found
+
+
+def potions_still_there(full, cells):
+    """지난번 find_potions 가 찾은 칸 [(종류, x, y)] 에 그 아이콘이 아직 그대로 있는지 (그 자리만 본다 — 아주 가볍다).
+    하나라도 없어졌거나 옮겨졌으면 False → 전체를 다시 찾는다."""
+    H, W = full.shape[:2]
+    for kind, ax, ay in cells:
+        p = POTIONS.get(kind)
+        if p is None or p.get("tmpl") is None or ay < 1 or ax < 1 or ay + 30 > H or ax + 30 > W:
+            return False
+        if p.get("shape"):
+            score = float(np.nan_to_num(cv2.matchTemplate(full[ay:ay + 9, ax + 11:ax + 29], p["tmpl"], cv2.TM_CCOEFF_NORMED))[0, 0])
+        else:
+            score = float(np.nan_to_num(cv2.matchTemplate(_hue_sat(full[ay:ay + 9, ax:ax + 30]), p["tmpl"],
+                                                          cv2.TM_CCORR_NORMED, mask=p["mask"]))[0, 0])
+        if score < p["thr"]:
+            return False
+        if p["mask"] is not None:
+            m = p["mask"][..., 0] > 0
+            sat = cv2.cvtColor(full[ay:ay + 9, ax:ax + 30], cv2.COLOR_BGR2HSV)[..., 1] > 110
+            if (sat & m).sum() < 0.25 * m.sum():
+                return False
+        sure = p.get("shape") and score >= 0.95
+        if not (sure or (_buff_slot(full, ax, ay) and (_buff_slot(full, ax - 32, ay, True) or _buff_slot(full, ax + 32, ay, True)))):
+            return False
+    return True
 
 
 def _buff_slot(full, ax, ay, loose=False):
@@ -2983,7 +3013,7 @@ class App:
         last_loop = time.time()
         last_read = 0.0
         last_save = time.time()
-        potion_cells, last_potion_find = [], 0.0
+        potion_cells, last_potion_find, last_potion_check, potion_key = [], 0.0, 0.0, None
         pstate = {}                       # 비약 종류별 알림 상태
         boost = {"secs": None, "at": 0.0, "seen": 0.0}   # 부스터: 마지막으로 읽은 초와 그 시각
         last_map_change = 0.0             # 맵을 옮긴 시각 (룬이 사라진 게 맵 이동 때문인지 구분)
@@ -3137,11 +3167,18 @@ class App:
 
                     # --- 비약·부스터: 버프창에서 아이콘을 찾고, 노란 시간 글자가 설정한 시점 이하가 되면 알림
                     potion = {}
-                    if bright and now - last_potion_find > 2.0:
+                    if bright and now - last_potion_check > 2.0:
+                        # 2초마다 찾았던 자리에 아이콘이 그대로 있는지만 보고, 바뀌었거나 6초가 지나면 전체를 다시 찾는다
+                        # (전체 찾기 ~80ms → 자리 확인 ~1ms. 새로 먹은 비약은 늦어도 6초 안에 잡힌다)
                         on_kinds = {k for row, (_, ks) in BUFF_ROWS.items()
                                     if row != "booster" and cfg["potion_settings"][row]["enabled"] for k in ks}
-                        potion_cells = find_potions(ui, on_kinds) if on_kinds else []   # 꺼진 줄은 확인 안 함
-                        last_potion_find = now
+                        key = (frozenset(on_kinds), ui.shape)
+                        last_potion_check = now
+                        if not on_kinds:
+                            potion_cells = []                  # 꺼진 줄은 확인 안 함
+                        elif key != potion_key or now - last_potion_find > 6.0 or not potions_still_there(ui, potion_cells):
+                            potion_cells = find_potions(ui, on_kinds)
+                            last_potion_find, potion_key = now, key
                     for kind, (_, kinds) in BUFF_ROWS.items():
                         ps = cfg["potion_settings"][kind]
                         st = pstate.setdefault(kind, {"low": 0, "alerted": False, "last": 0.0, "low_seen": 0.0})
