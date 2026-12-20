@@ -72,10 +72,43 @@ APP_ICON = APP_DIR / "icon.ico"
 
 def _use_app_icon(win):
     """customtkinter 는 창마다 0.2초 뒤 자기 파란 아이콘을 붙인다 → 모든 창(PIP·설정 창 포함)에 앱 아이콘을 붙이게 바꿈.
-    창이 여럿이면 작업 표시줄은 한 버튼으로 묶고 그중 한 창의 아이콘을 보여 줘서, 하나라도 빠지면 파란 네모가 나옴."""
+    창이 여럿이면 작업 표시줄은 한 버튼으로 묶고 그중 한 창의 아이콘을 보여 줘서, 하나라도 빠지면 파란 네모가 나옴.
+    작업 표시줄 이름·아이콘(창 속성)도 같이 붙인다 — 메인 창에만 붙이면, 자동 실행으로 메인 창 없이
+    PIP 만 떠 있을 때 버튼이 "Python" 그림으로 나왔음."""
     try:
         if APP_ICON.exists():
             win.iconbitmap(str(APP_ICON))
+    except Exception:
+        pass
+    _apply_taskbar_identity(win)
+
+
+def relaunch_command():
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
+    return f'"{Path(sys.executable).resolve()}" "{Path(__file__).resolve()}"'
+
+
+def _apply_taskbar_identity(win):
+    """창의 바깥 창(작업 표시줄 버튼 주인)에 룬 알리미 이름·아이콘을 붙인다.
+    바깥 창은 처음 보일 때 생기므로(숨긴 채 만든 창은 아직 없음) 보일 때(<Map>)마다 다시 확인."""
+    if not APP_ICON.exists():
+        return
+
+    def apply(_e=None):
+        try:
+            hwnd = user32.GetParent(win.winfo_id())
+        except Exception:
+            return
+        if hwnd and getattr(win, "_identity_hwnd", None) != hwnd:   # 창마다 (다시 만든 바깥 창이면 다시)
+            win._identity_hwnd = hwnd
+            set_taskbar_identity(hwnd, "룬 알리미", str(APP_ICON), relaunch_command())
+
+    try:
+        if not getattr(win, "_identity_bound", False):
+            win._identity_bound = True
+            win.bind("<Map>", apply, add="+")
+        apply()
     except Exception:
         pass
 
@@ -1706,6 +1739,7 @@ class PipWindow:
         f = lambda size, bold=False: ctk.CTkFont(FONT, S(size), "bold" if bold else "normal")
         win = self.win = ctk.CTkToplevel(app.root, fg_color=C["bg"])
         win.withdraw()
+        win.title("룬 알리미")              # 작업 표시줄 미리보기에 "CTkToplevel" 대신
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         win.attributes("-alpha", PIP_ALPHAS.get(app.cfg.get("pip_alpha"), 0.93))
@@ -2181,20 +2215,7 @@ class App:
         self.tray = None
         self.tray_hint_shown = False
         self.start_tray()
-        _use_app_icon(self.root)
-        if APP_ICON.exists():
-            if getattr(sys, "frozen", False):
-                cmd = f'"{Path(sys.executable).resolve()}"'
-            else:
-                cmd = f'"{Path(sys.executable).resolve()}" "{Path(__file__).resolve()}"'
-
-            def identity(_e=None):              # 바깥 창(작업 표시줄 버튼 주인)은 처음 보일 때 생겨서 그때 한 번
-                hwnd = user32.GetParent(self.root.winfo_id())
-                if hwnd and not getattr(self, "_identity_set", False):
-                    self._identity_set = True
-                    set_taskbar_identity(hwnd, "룬 알리미", str(APP_ICON), cmd)
-            self.root.bind("<Map>", identity, add="+")
-            self.root.after(500, identity)
+        _use_app_icon(self.root)                # 아이콘 + 작업 표시줄 이름 (보일 때마다 확인)
         self.set_state("idle", "‘감시 시작’을 누르면 미니맵을 찾아 지켜볼게요.")
         self.set_exp("idle", "감시를 시작하면 경험치가 오르는지 볼게요")
         self.fit_on_screen()
