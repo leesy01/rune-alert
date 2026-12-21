@@ -3213,6 +3213,7 @@ class App:
         exp_last_change = 0.0
         exp_seen_change = False
         exp_alerted_at = 0.0
+        exp_raw = None            # 마지막으로 읽은 경험치 숫자 (그림만 바뀌고 숫자는 그대로면 경험치가 안 오른 것)
         map_fp, map_shape = None, None   # 지금 맵의 미니맵 지문
         map_exp_changes = 0               # 이 맵에서 경험치가 오른 횟수
         hunting_map = False               # 이 맵이 사냥터인지 (경험치가 2번 이상 오르면 True)
@@ -3311,16 +3312,26 @@ class App:
                             if exp_ref is None:
                                 exp_ref, exp_last_change, exp_seen_change, exp_alerted_at = band, now, False, 0.0
                             elif exp_changed(exp_ref, band):
-                                gap = now - exp_last_change
-                                if map_exp_changes >= 1 and gap <= HUNT_GAP_SECONDS:
-                                    self.stats.hunt_seconds += gap      # 같은 맵에서 연달아 오른 사이 시간 = 사냥한 시간
-                                    if self.stats.on_main is not False:  # 경험치 %는 본캐만 세니 효율도 본캐 시간으로
-                                        self.stats.main_seconds += gap
-                                exp_ref, exp_last_change, exp_seen_change, exp_alerted_at = band, now, True, 0.0
-                                last_read = 0.0                      # 바뀌었으니 숫자 바로 읽기
-                                map_exp_changes += 1
-                                if map_exp_changes >= 2:
-                                    hunting_map = True
+                                # 경험치바는 반투명이라 뒤 배경(흰 이펙트 등)이 비치면 그림만 바뀔 수 있다
+                                # → 숫자를 바로 읽어 그대로면 경험치가 오른 게 아님 (못 읽으면 그림 변화를 믿는다)
+                                reading = read_exp(full, grabber.band)
+                                if reading:
+                                    self.stats.update(*reading)
+                                    last_read = now
+                                real = reading is None or exp_raw is None or reading != exp_raw
+                                if reading:
+                                    exp_raw = reading
+                                exp_ref = band
+                                if real:
+                                    gap = now - exp_last_change
+                                    if map_exp_changes >= 1 and gap <= HUNT_GAP_SECONDS:
+                                        self.stats.hunt_seconds += gap      # 같은 맵에서 연달아 오른 사이 시간 = 사냥한 시간
+                                        if self.stats.on_main is not False:  # 경험치 %는 본캐만 세니 효율도 본캐 시간으로
+                                            self.stats.main_seconds += gap
+                                    exp_last_change, exp_seen_change, exp_alerted_at = now, True, 0.0
+                                    map_exp_changes += 1
+                                    if map_exp_changes >= 2:
+                                        hunting_map = True
                             idle = now - exp_last_change
                             self.exp_idle_now = idle
                             limit = cfg["exp_idle_seconds"]
@@ -3349,6 +3360,7 @@ class App:
                             if reading:
                                 self.stats.update(*reading)
                                 last_read = now
+                                exp_raw = reading
                     if bright:
                         # 조각: 3초마다. 같은 값이 두 번 연속이면 반영
                         for key, reader, upd, every in (("frag", read_fragments, self.stats.update_frag, 3.0),):
