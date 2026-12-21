@@ -1899,6 +1899,21 @@ class PipWindow:
         self.boost_val = ctk.CTkLabel(self.boost_box, text="--", font=f(15, True), text_color=C["sub"])
         self.boost_val.pack(side="right", padx=S(10))
 
+        # 비약 · 유니온 버프 / 야누스: 알림을 켠 줄만 보인다 (부스터처럼 남은 시간, 알림 시점이면 빨갛게)
+        self.buff_rows = {}
+        for kind, icon_name, name in (("all", "bottle_yellow.png", " 비약·유니온"), ("extra", "buff_extra.png", " 야누스")):
+            box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
+            try:
+                pil = Image.open(ASSETS / icon_name).convert("RGBA")
+                img = ctk.CTkImage(light_image=pil, size=(S(22), S(22)))
+            except Exception:
+                img = None
+            ctk.CTkLabel(box, text=name, image=img, compound="left", font=f(12, True),
+                         text_color=C["text"]).pack(side="left", padx=(S(8), 0), pady=S(6))
+            val = ctk.CTkLabel(box, text="--", font=f(15, True), text_color=C["sub"])
+            val.pack(side="right", padx=S(10))
+            self.buff_rows[kind] = {"box": box, "val": val, "shown": False}
+
         # 축복의 룬: 일반 룬을 몇 번 더 풀어야 하는지 (오른쪽 클릭으로 직접 맞추기)
         self.boost_box.pack_configure(pady=(0, S(6)))
         self.bless_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
@@ -1914,6 +1929,8 @@ class PipWindow:
         self.bless_val.pack(side="right", padx=S(10))
         for wdg in self.all_widgets(self.bless_box):
             wdg.bind("<Button-3>", lambda e: app.set_bless_count(), add="+")
+        self.S = S
+        self.show_buff_rows()
 
         for wdg in self.all_widgets(win):
             if wdg not in (close, used, watch) and wdg.master not in (close, used, watch):
@@ -2066,7 +2083,44 @@ class PipWindow:
         else:
             set_w(self.boost_box, fg_color=C["field"])
         set_w(self.boost_val, text=val, text_color=vcolor)
+        # --- 비약 · 유니온 버프 / 야누스
+        self.show_buff_rows()
+        for kind, row in self.buff_rows.items():
+            if not row["shown"]:
+                continue
+            b = d["buffs"].get(kind) if d and d.get("buffs") else None
+            before = self.app.cfg["potion_settings"][kind]["before"]
+            hot = False
+            if b is None:
+                val, vcolor = "--", C["sub"]
+            elif not b["active"]:
+                val, vcolor = "안 쓰는 중", C["sub"]
+            elif b["secs"] is None:
+                val, vcolor = "10분 이상", C["mint"]
+            elif b["secs"] <= before:
+                hot = True
+                val, vcolor = f"다시 쓰세요! {b['secs']}초", "#FFFFFF"
+            else:
+                val, vcolor = fmt_secs(b["secs"]), C["mint"]
+            if hot:
+                set_w(row["box"], fg_color="#E2525C" if self.flash else "#7A1F28")
+                border = "#E2525C"
+            else:
+                set_w(row["box"], fg_color=C["field"])
+            set_w(row["val"], text=val, text_color=vcolor)
         set_w(self.box, border_color=border)
+
+    def show_buff_rows(self):
+        """알림을 켠 비약 줄만 PIP 에 보이게 (설정에서 켜고 끄면 바로 따라감)."""
+        S = self.S
+        for kind, row in self.buff_rows.items():
+            on = bool(self.app.cfg["potion_settings"][kind]["enabled"])
+            if on != row["shown"]:
+                row["shown"] = on
+                if on:
+                    row["box"].pack(fill="x", padx=S(10), pady=(0, S(6)), before=self.bless_box)
+                else:
+                    row["box"].pack_forget()
 
 
 class App:
@@ -3454,7 +3508,8 @@ class App:
                     cd_on = cd_left is not None and 0 < cd_left and not rune_on
                     pip = {"rune": rune[0], "rune_on": rune_on, "cd_on": cd_on,
                            "cd_left": cd_left if cd_on else None, "cd_total": RUNE_COOLDOWN,
-                           "booster": potion.get("booster"), "booster_before": cfg["potion_settings"]["booster"]["before"]}
+                           "booster": potion.get("booster"), "booster_before": cfg["potion_settings"]["booster"]["before"],
+                           "buffs": {k: potion.get(k) for k in BUFF_ROWS if k != "booster"}}
                     self.post(rune, exp, preview, stats, potion, pip)
                     time.sleep(cfg["interval"] if full is not None else 0.8)
                 except Exception:          # 한 번 오류가 나도 감시는 계속 (전에는 여기서 조용히 멈췄음)
