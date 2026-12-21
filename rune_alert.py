@@ -29,7 +29,7 @@ from pathlib import Path
 
 import customtkinter as ctk
 from share_dialog import ShareDialog, fit, window_thumbnail
-from character_window import CharacterWindow, portrait_summary
+from character_window import CharacterWindow, portrait_summary, fetch_portrait
 import cv2
 cv2.setNumThreads(1)
 import mss
@@ -1356,6 +1356,51 @@ def ocr_lines(img_bgr, scale=3):
         return [ln.text for ln in asyncio.run(run()).lines]
     except Exception:
         return []
+
+
+def read_char_tag(full):
+    """화면 왼쪽 아래 'Lv.293 서렌이레테' → (293, '서렌이레테'처럼 읽힌 이름). 못 읽으면 None.
+    이름은 글자 인식이 조금씩 틀리므로(서렌이레리 등) 계정 캐릭터 목록과 맞춰서 쓴다 (match_character)."""
+    ui, s = ui_view(full)
+    if ui is None or ui.shape[0] < 100:
+        return None
+    H = ui.shape[0]
+    crop = full[int((H - 40) * s):int((H - 18) * s), 0:int(220 * s)]
+    if s != 1.0:
+        crop = cv2.resize(crop, (220, 22), interpolation=cv2.INTER_AREA)
+    m = re.search(r"(\d{2,3})\s*(\S.*)", " ".join(ocr_lines(crop)))
+    if not m:
+        return None
+    level, name = int(m.group(1)), re.sub(r"\s", "", m.group(2))
+    if not 10 <= level <= 300 or len(name) < 2:
+        return None
+    return level, name
+
+
+def _jamo(s):
+    """한글을 자모로 풀어 쓴다 (글자 하나가 조금 틀려도 비슷하게 보이게: 레→리 는 모음만 다름)."""
+    out = []
+    for ch in s:
+        c = ord(ch) - 0xAC00
+        if 0 <= c < 11172:
+            out += [chr(0x1100 + c // 588), chr(0x1161 + c % 588 // 28)] + ([chr(0x11A7 + c % 28)] if c % 28 else [])
+        else:
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def match_character(level, ocr_name, account):
+    """읽은 레벨·이름 → 계정 캐릭터 목록에서 그 캐릭터 이름. 확실하지 않으면 None.
+    목록의 레벨은 받아 둔 때 값이라 지금보다 낮을 수 있다 (높을 수는 없음)."""
+    import difflib
+    want = _jamo(ocr_name)
+    scored = sorted(((difflib.SequenceMatcher(None, want, _jamo(c["name"])).ratio(), c["name"])
+                     for c in account if level - 15 <= (c.get("level") or 0) <= level), reverse=True)
+    if not scored or scored[0][0] < 0.6:
+        return None
+    if len(scored) > 1 and scored[0][0] - scored[1][0] < 0.08:
+        return None
+    return scored[0][1]
 
 
 DIGIT_LOOKALIKE = str.maketrans({"H": "4", "O": "0", "o": "0", "D": "0", "l": "1", "I": "1", "|": "1",
@@ -3158,6 +3203,7 @@ class App:
         cd_icon_seen = None               # 룬 쿨타임 아이콘이 직전에 보였는지 (None = 아직 모름)
         last_cd_check = 0.0
         last_thumb = 0.0
+        last_tag = 0.0                    # 왼쪽 아래 레벨·이름 마지막으로 읽은 시각
         loot = {"frag_at": 0.0, "frag": None}   # 조각: 마지막으로 읽은 값 (두 번 같아야 믿음)
         # 룬을 쓰면 25초 동안 1초마다 버프창을 보고 일반 룬인지 축복의 룬인지 센다
         bw = {"used": self.cfg.get("rune_used_at"), "until": 0.0, "next": 0.0, "bless": 0, "normal": 0}
@@ -3224,6 +3270,13 @@ class App:
                         if seen and cd_icon_seen is False and (used is None or now - used > 60):
                             self.root.after(0, self.mark_rune_used)
                         cd_icon_seen = seen
+
+                    # --- 접속한 캐릭터: 왼쪽 아래 'Lv.293 이름' 을 10초마다 읽어 사진을 그 캐릭터로 (글자 인식 ~50ms)
+                    if bright and now - last_tag >= 10.0:
+                        last_tag = now
+                        tag = read_char_tag(full)
+                        if tag:
+                            self.root.after(0, lambda t=tag: self.on_char_tag(*t))
 
                     # --- 사냥(경험치): 기록은 항상, '사냥 확인' 스위치는 멈춤 알림 소리만 켜고 끈다
                     if True:
@@ -3479,10 +3532,43 @@ class App:
         self.char_win = CharacterWindow(self, C, FONT, DATA_DIR, hunt_history, lambda: save_config(self.cfg),
                                         on_change=self.update_portrait)
 
+    def on_char_tag(self, level, ocr_name):
+        """게임 왼쪽 아래에서 읽은 레벨·이름 (감시 중 10초마다). 계정 캐릭터 목록과 맞춰 두 번 연달아 같으면
+        사진을 그 캐릭터로 바꾼다. 목록이 없으면(내 캐릭터 창을 안 열어 봄) 아무것도 안 함."""
+        acc = getattr(self, "_account", None)
+        if acc is None or time.time() - getattr(self, "_account_at", 0) > 600:
+            try:
+                acc = json.loads((DATA_DIR / "nexon_growth.json").read_text(encoding="utf-8")).get("account") or []
+            except Exception:
+                acc = []
+            self._account, self._account_at = acc, time.time()
+        name = match_character(level, ocr_name, acc) if acc else None
+        if name is None:
+            return
+        prev, self._tag_cand = getattr(self, "_tag_cand", None), name
+        if prev != name or (name, level) == getattr(self, "live_char", None):
+            return
+        self.live_char = (name, level)
+        self.update_portrait()
+        if not getattr(self, "_fetching", False):        # 그림이 없으면 받아 와서 다시 그림
+            self._fetching = True
+
+            def work():
+                try:
+                    if fetch_portrait(DATA_DIR, name):
+                        self.root.after(0, self.update_portrait)
+                finally:
+                    self._fetching = False
+            threading.Thread(target=work, daemon=True).start()
+
     def update_portrait(self):
-        """사냥 기록 칸 왼쪽 큰 캐릭터 사진 · 이름 · 레벨 (내 캐릭터 창에서 받아 둔 기록)."""
-        name = self.cfg.get("nexon_character", "")
+        """사냥 기록 칸 왼쪽 큰 캐릭터 사진 · 이름 · 레벨. 게임에 접속한 캐릭터를 알아봤으면 그 캐릭터,
+        아니면 내 캐릭터 창에서 고른 캐릭터 (받아 둔 기록)."""
+        live = getattr(self, "live_char", None)
+        name = live[0] if live else self.cfg.get("nexon_character", "")
         text, img = portrait_summary(DATA_DIR, name)
+        if live and (" · " not in (text or "") or f"Lv.{live[1]} " not in text):
+            text = f"{name} · Lv.{live[1]}"         # 기록이 없거나 옛 레벨 → 화면에서 읽은 레벨
         if not text:
             self.portrait_img.configure(image=None, text="👤", font=ctk.CTkFont(FONT, 40))
             self.portrait_name.configure(text="내 캐릭터")
@@ -3492,6 +3578,9 @@ class App:
             big = img.resize((192, 192), Image.NEAREST)        # 도트 그림이라 뭉개지지 않게
             self.portrait_ctk = ctk.CTkImage(big, size=(86, 86))
             self.portrait_img.configure(image=self.portrait_ctk, text="")
+        else:                                                  # 다른 캐릭터로 바뀌었는데 그림이 아직 없음 (받는 중)
+            self.portrait_ctk = None
+            self.portrait_img.configure(image=None, text="👤", font=ctk.CTkFont(FONT, 40))
         lv = text.split(" · ", 1)[1] if " · " in text else ""
         self.portrait_name.configure(text=name if len(name) <= 8 else name[:7] + "…")
         self.portrait_level.configure(text=lv)

@@ -180,6 +180,30 @@ def portrait_summary(data_dir, name):
     return text, ImageCache(data_dir).get(name)
 
 
+def fetch_portrait(data_dir, name):
+    """그 캐릭터 그림이 없거나 오래됐으면 넥슨 API 로 받아 nexon_images 에 둔다 (2번 호출). 받았거나 이미 있으면 True.
+    기록 파일(nexon_growth.json)은 내 캐릭터 창과 같이 쓰므로 여기선 건드리지 않는다."""
+    cache = ImageCache(data_dir)
+    if cache.fresh(name):
+        return True
+    try:
+        key = (data_dir / "nexon_api_key.txt").read_text(encoding="utf-8").strip()
+    except Exception:
+        return cache.get(name) is not None
+    if not key:
+        return cache.get(name) is not None
+    try:
+        api = NexonApi(key)
+        oc = api.get("id", character_name=name)["ocid"]
+        img = fetch_image(api.get("character/basic", ocid=oc).get("character_image"))
+    except Exception:
+        return cache.get(name) is not None
+    if img is None:
+        return False
+    cache.put(name, img)
+    return True
+
+
 def kst_today():
     return (dt.datetime.utcnow() + dt.timedelta(hours=9)).date()
 
