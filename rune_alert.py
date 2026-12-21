@@ -652,7 +652,9 @@ def _read_exp_scaled(strip, k):
 
 STATS_PATH = DATA_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
 HISTORY_PATH = DATA_DIR / "history.json"   # 날짜별 사냥 기록 {"2026-12-10": {...}}
-HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda")
+HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda", "main_seconds")
+# main_seconds = 사냥 시간 중 본캐로 사냥한 시간 (경험치 %는 본캐만 세므로 시간당 효율은 이걸로 나눈다).
+# 1.2.4 전 기록엔 없어서 hunt_seconds 로 채운다.
 
 
 def today_str():
@@ -667,15 +669,23 @@ def clean_history(h):
     """history.json 이 깨졌거나 칸이 빠져도 앱이 안 죽게: 날짜별로 숫자 칸만 남기고 없는 칸은 0."""
     if not isinstance(h, dict):
         return {}
-    return {d: {k: (rec.get(k) if _num(rec.get(k)) else 0) for k in HISTORY_KEYS}
+    return {d: fill_main_seconds({k: (rec.get(k) if _num(rec.get(k)) else 0) for k in HISTORY_KEYS},
+                                 "main_seconds" in rec)
             for d, rec in h.items() if isinstance(d, str) and isinstance(rec, dict)}
+
+
+def fill_main_seconds(rec, known):
+    """main_seconds 가 없는 옛 기록은 전체 사냥 시간을 본캐 시간으로 본다."""
+    if not known or not _num(rec.get("main_seconds")):
+        rec["main_seconds"] = rec.get("hunt_seconds", 0) or 0
+    return rec
 
 
 class HuntStats:
     """오늘 사냥 기록: 얻은 경험치, 사냥한 시간. 자정(24:00)에 초기화된다."""
 
     FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda",
-              "frag_last", "main_need")
+              "frag_last", "main_need", "main_seconds")
 
     def __init__(self):
         self.history = {}
@@ -683,6 +693,7 @@ class HuntStats:
         self.frag_drop, self.frag_drop_val = 0, None
         self.main_need = None           # 본캐의 필요 경험치 (날이 바뀌어도 이어서 씀 — 부캐로 하루를 시작해도 본캐만 세게)
         self.cand = None                # 본캐와 다른 캐릭으로 보이는 마지막 값 (두 번 연달아 같아야 믿음)
+        self.on_main = None             # 지금 본캐로 사냥 중인지 (None = 아직 모름 → 본캐로 침)
         try:
             self.history = clean_history(json.loads(HISTORY_PATH.read_text(encoding="utf-8")))
         except Exception:
@@ -701,6 +712,7 @@ class HuntStats:
         self.gained_exp = 0
         self.levels = 0
         self.hunt_seconds = 0.0
+        self.main_seconds = 0.0     # 그중 본캐로 사냥한 시간
         self.sol_erda = 0           # 오늘 얻은 솔 에르다 조각
 
     def load(self):
@@ -718,7 +730,8 @@ class HuntStats:
                     del d[k]
             if isinstance(d.get("date"), str) and d["date"] != today_str() \
                     and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) > 0:
-                self.history[d["date"]] = {k: d.get(k, 0) for k in HISTORY_KEYS}   # 앱을 끈 채 날이 바뀜
+                self.history[d["date"]] = fill_main_seconds({k: d.get(k, 0) for k in HISTORY_KEYS},
+                                                            "main_seconds" in d)   # 앱을 끈 채 날이 바뀜
                 self.save_history()
                 self.frag_last = d.get("frag_last")
                 self.main_need = d.get("main_need")
@@ -726,6 +739,8 @@ class HuntStats:
                 for k in self.FIELDS:
                     if k in d:
                         setattr(self, k, tuple(d[k]) if k == "last" and d[k] else d[k])
+                if "main_seconds" not in d:
+                    self.main_seconds = self.hunt_seconds
         except Exception:
             pass
 
@@ -801,8 +816,10 @@ class HuntStats:
                 self.gained_exp += int(max(0, last_need - last_exp)) + exp
                 self.levels += 1
                 self.last, self.main_need, self.cand = (exp, pct), need, None
+                self.on_main = True
                 return
             if same:
+                self.on_main = True
                 if last_pct <= pct < last_pct + 5 and exp >= last_exp:
                     self.gained_pct += pct - last_pct
                     self.gained_exp += exp - last_exp
@@ -810,14 +827,17 @@ class HuntStats:
                 return                                   # 줄었거나 너무 튄 값 → 무시
         elif self.main_need and abs(need / self.main_need - 1) <= 0.002 + 0.0012 / pct:
             self.last, self.cand = (exp, pct), None      # 새 날 첫 값이 어제 본캐와 같은 캐릭 → 바로 이어서
+            self.on_main = True
             return
         # 다른 캐릭(또는 처음 본 값, 잘못 읽은 값): 두 번 연달아 같은 캐릭으로 읽혀야 믿는다
         c = self.cand
         self.cand = (exp, pct, need)
+        main = self.main_need or (self.last[0] * 100 / self.last[1] if self.last else None)
+        is_main = main is None or need >= main * (1 - 0.002 - 0.0006 / pct)
+        self.on_main = is_main                           # 사냥 시간을 본캐 시간에 넣을지 (한 번 읽은 값으로 바로)
         if c is None or not self._same_need(need, pct, c[2], c[1]):
             return
-        main = self.main_need or (self.last[0] * 100 / self.last[1] if self.last else None)
-        if main is None or need >= main * (1 - 0.002 - 0.0006 / pct):
+        if is_main:
             # 본캐(처음 보거나, 앱을 끈 사이 레벨업했거나, 더 높은 캐릭) → 여기서부터 센다 (이 값까지는 안 더함)
             self.last, self.main_need, self.cand = (exp, pct), need, None
         # 더 낮은 캐릭 = 부캐 → 무시. 본캐로 돌아오면 self.last 와 이어진다
@@ -825,12 +845,12 @@ class HuntStats:
     def efficiency(self, days=7):
         """사냥 효율: 오늘 시간당 %, 최근 days일 시간당 %, 하루 평균 % (사냥한 날만).
         시간당 값은 사냥 시간이 너무 짧으면 None (몇 분 사냥한 값으로는 들쭉날쭉해서)."""
-        rate_today = self.gained_pct / (self.hunt_seconds / 3600) if self.hunt_seconds >= 600 else None
+        rate_today = self.gained_pct / (self.main_seconds / 3600) if self.main_seconds >= 600 else None
         pct_sum, sec_sum, played = 0.0, 0.0, 0
         for _d, rec in self.recent(days):
             if not rec:
                 continue
-            p, s = rec.get("gained_pct", 0) or 0, rec.get("hunt_seconds", 0) or 0
+            p, s = rec.get("gained_pct", 0) or 0, rec.get("main_seconds", rec.get("hunt_seconds", 0)) or 0
             if p > 300:                  # 1.1.8 전 부캐 경험치를 잘못 센 날 (+864% 등) 은 빼고
                 continue
             pct_sum, sec_sum = pct_sum + p, sec_sum + s
@@ -842,7 +862,7 @@ class HuntStats:
     def snapshot(self):
         return {"pct": self.last[1] if self.last else None, "gained_pct": self.gained_pct,
                 "gained_exp": self.gained_exp, "levels": self.levels,
-                "hunt_seconds": self.hunt_seconds, "sol_erda": self.sol_erda, "frag_last": self.frag_last,
+                "hunt_seconds": self.hunt_seconds, "main_seconds": self.main_seconds, "sol_erda": self.sol_erda, "frag_last": self.frag_last,
                 **self.efficiency()}
 
 
@@ -2475,8 +2495,12 @@ class App:
             snap = self.stats.snapshot()
         put("gain", f"+{snap['gained_pct']:.3f}%", fmt_korean(snap["gained_exp"]) if snap["gained_exp"] else " ")
         rt = snap.get("rate_today")
-        put("time", fmt_duration(snap["hunt_seconds"]),
-            f"시간당 +{rt:.3f}%" if rt is not None else "실제로 사냥한 시간")
+        subs = []
+        if snap["hunt_seconds"] - snap.get("main_seconds", snap["hunt_seconds"]) >= 60:   # 부캐로도 사냥함
+            subs.append(f"본캐 {fmt_duration(snap['main_seconds'])}")
+        if rt is not None:
+            subs.append(f"시간당 +{rt:.3f}%")
+        put("time", fmt_duration(snap["hunt_seconds"]), " · ".join(subs) or "실제로 사냥한 시간")
         put("frag", f"+{snap['sol_erda']}개",
             f"지금 {snap['frag_last']}개" if snap["frag_last"] is not None else "솔 에르다 창을 찾는 중")
         parts = []
@@ -3290,6 +3314,8 @@ class App:
                                 gap = now - exp_last_change
                                 if map_exp_changes >= 1 and gap <= HUNT_GAP_SECONDS:
                                     self.stats.hunt_seconds += gap      # 같은 맵에서 연달아 오른 사이 시간 = 사냥한 시간
+                                    if self.stats.on_main is not False:  # 경험치 %는 본캐만 세니 효율도 본캐 시간으로
+                                        self.stats.main_seconds += gap
                                 exp_ref, exp_last_change, exp_seen_change, exp_alerted_at = band, now, True, 0.0
                                 last_read = 0.0                      # 바뀌었으니 숫자 바로 읽기
                                 map_exp_changes += 1

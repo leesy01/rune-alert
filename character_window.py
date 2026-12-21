@@ -298,7 +298,8 @@ def daily_rows(ch, hunt_history, n):
         prev = days.get((d - dt.timedelta(1)).isoformat())
         ok = lambda x: x and "level" in x
         gain = (progress(cur) - progress(prev)) * 100 if ok(cur) and ok(prev) else None
-        hunt = (hunt_history.get(d.isoformat()) or {}).get("hunt_seconds")
+        rec = hunt_history.get(d.isoformat()) or {}
+        hunt = rec.get("main_seconds", rec.get("hunt_seconds"))   # 본캐 성장과 맞추려고 본캐로 사냥한 시간
         rows.append((d, cur if ok(cur) else None, gain, hunt))
     return rows
 
