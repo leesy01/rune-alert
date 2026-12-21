@@ -2202,6 +2202,11 @@ class App:
         ctk.CTkButton(head, text="내 캐릭터", width=84, height=34, corner_radius=17, font=f(12, True),
                       fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
                       command=self.open_character).pack(side="right", padx=(0, 8))
+        # 켜 둔 사이 새 버전이 나오면 게임 중에 창을 띄우지 않고 이 버튼만 보여 준다
+        self.update_info, self.update_win = None, None
+        self.update_btn = ctk.CTkButton(head, text="", width=110, height=34, corner_radius=17, font=f(12, True),
+                                        fg_color=C["accent"], hover_color=C["accent_hover"],
+                                        command=lambda: self.update_info and self.show_update(self.update_info))
         if get_startup():
             set_startup(True)          # 폴더를 옮겼어도 지금 위치로 다시 적어 둔다
 
@@ -2397,22 +2402,40 @@ class App:
             self.root.after(1000, lambda: None if self.running else self.start())
 
     # ---- 자동 업데이트: GitHub Release 에 새 버전이 있으면 물어보고 받아서 바꿔 끼운다
-    def check_update(self):
+    UPDATE_EVERY_MS = 6 * 3600 * 1000      # 켜 둔 채로도 6시간마다 새 버전 확인
+
+    def check_update(self, popup=True):
+        """새 버전 확인. 앱을 켤 때(popup)는 안내 창을 띄우고, 켜 둔 사이 확인할 땐 헤더 버튼만 보여 준다."""
         if not (getattr(sys, "frozen", False) or os.environ.get("RUNE_ALERT_PRETEND_VERSION")):
             return                                   # 소스로 실행할 땐 확인 안 함 (exe 일 때만)
+        self.root.after(self.UPDATE_EVERY_MS, lambda: self.check_update(popup=False))
 
         def run():
-            shutil.rmtree(Path(tempfile.gettempdir()) / "rune-alert-update", ignore_errors=True)   # 지난 업데이트 찌꺼기
+            if popup:
+                shutil.rmtree(Path(tempfile.gettempdir()) / "rune-alert-update", ignore_errors=True)   # 지난 업데이트 찌꺼기
             try:
                 info = fetch_latest_release()
             except Exception:
                 return                               # 인터넷이 안 되면 그냥 넘어감
             if info and info["version"] != self.cfg.get("skip_version"):
-                self.root.after(0, lambda: self.show_update(info))
+                self.root.after(0, lambda: self.offer_update(info, popup))
         threading.Thread(target=run, daemon=True).start()
 
+    def offer_update(self, info, popup):
+        self.update_info = info
+        self.update_btn.configure(text=f"새 버전 {info['version']}")
+        if not self.update_btn.winfo_manager():          # 아직 안 붙였으면 (창이 숨어 있어도 정확)
+            self.update_btn.pack(side="right", padx=(0, 8))
+        if popup:
+            self.show_update(info)
+
     def show_update(self, info):
+        if self.update_win is not None and self.update_win.winfo_exists():
+            self.update_win.lift()
+            self.update_win.focus_force()
+            return
         dlg, f, _ = self.option_dialog(f"새 버전 {info['version']}이 나왔어요")
+        self.update_win = dlg
         ctk.CTkLabel(dlg, text=f"지금 버전 {APP_VERSION} → 새 버전 {info['version']}", font=f(12),
                      text_color=C["sub"]).pack(anchor="w", padx=20)
         box = ctk.CTkTextbox(dlg, width=440, height=200, corner_radius=10, font=f(12), fg_color=C["field"],
@@ -2429,6 +2452,7 @@ class App:
         def skip():
             self.cfg["skip_version"] = info["version"]
             save_config(self.cfg)
+            self.update_btn.pack_forget()
             dlg.destroy()
 
         def start():
@@ -3598,7 +3622,7 @@ class App:
         switch("startup", "Windows 시작 시 자동 실행", "컴퓨터를 켜면 트레이에서 조용히 켜져요", self.toggle_startup)
         switch("auto_start", "켜면 바로 감시 시작", "앱을 켜자마자 미니맵을 지켜봐요", self.toggle_auto_start)
         section("PIP 창")
-        switch("pip", "PIP 창 보이기", "게임 위에 룬 · 부스터 · 축복의 룬을 띄워요", lambda: self.toggle_pip())
+        switch("pip", "PIP 창 보이기", "게임 위에 룬 · 부스터 · 비약 · 축복의 룬을 띄워요", lambda: self.toggle_pip())
         choice("크기", {"작게": "small", "보통": "normal", "크게": "large", "아주 크게": "xlarge"},
                "pip_size", "normal", self.rebuild_pip)
         choice("투명도", {"불투명": "solid", "보통": "normal", "옅게": "light", "더 옅게": "lighter"},
