@@ -3246,6 +3246,7 @@ class App:
                 self.pip.update(None)
                 self.pip.refresh_watch_btn()
             self.clear_preview()
+            self.refresh_tray()
         else:
             self.start()
 
@@ -3258,6 +3259,7 @@ class App:
         self.set_state("search", "미니맵을 찾고 있어요…")
         if self.pip is not None:
             self.pip.refresh_watch_btn()
+        self.refresh_tray()
         threading.Thread(target=self.watch_loop, daemon=True).start()
 
     def post(self, *args):
@@ -3778,12 +3780,27 @@ class App:
             img = Image.new("RGB", (64, 64), C["accent"])
         menu = pystray.Menu(
             pystray.MenuItem("열기", lambda: self.root.after(0, self.show_window), default=True),
+            pystray.MenuItem(lambda item: "감시 멈추기" if self.running else "감시 시작",
+                             lambda: self.root.after(0, self.toggle)),
             pystray.MenuItem("PIP 창 켜기/끄기", lambda: self.root.after(0, self.toggle_pip)),
             pystray.MenuItem("Windows 시작 시 자동 실행", lambda: self.root.after(0, self.toggle_startup),
                              checked=lambda item: get_startup()),
             pystray.MenuItem("끝내기", lambda: self.root.after(0, self.on_close)))
-        self.tray = pystray.Icon("RuneAlert", img, "룬 알리미", menu)
+        self.tray = pystray.Icon("RuneAlert", img, self.tray_title(), menu)
         self.tray.run_detached()
+
+    def tray_title(self):
+        return "룬 알리미 · " + ("감시 중" if self.running else "감시 꺼짐")
+
+    def refresh_tray(self):
+        """감시를 켜고 끌 때: 트레이 메뉴 글자(감시 시작/멈추기)와 마우스를 올렸을 때 보이는 글자."""
+        if self.tray is None:
+            return
+        try:
+            self.tray.update_menu()
+            self.tray.title = self.tray_title()
+        except Exception:
+            pass
 
     def hide_to_tray(self):
         if self.tray is None:              # 트레이를 못 쓰면 그냥 끈다
