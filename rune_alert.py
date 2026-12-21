@@ -9,6 +9,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import json
+import math
 import re
 import os
 import shutil
@@ -821,10 +822,51 @@ class HuntStats:
             self.last, self.main_need, self.cand = (exp, pct), need, None
         # 더 낮은 캐릭 = 부캐 → 무시. 본캐로 돌아오면 self.last 와 이어진다
 
+    def efficiency(self, days=7):
+        """사냥 효율: 오늘 시간당 %, 최근 days일 시간당 %, 하루 평균 % (사냥한 날만).
+        시간당 값은 사냥 시간이 너무 짧으면 None (몇 분 사냥한 값으로는 들쭉날쭉해서)."""
+        rate_today = self.gained_pct / (self.hunt_seconds / 3600) if self.hunt_seconds >= 600 else None
+        pct_sum, sec_sum, played = 0.0, 0.0, 0
+        for _d, rec in self.recent(days):
+            if not rec:
+                continue
+            p, s = rec.get("gained_pct", 0) or 0, rec.get("hunt_seconds", 0) or 0
+            if p > 300:                  # 1.1.8 전 부캐 경험치를 잘못 센 날 (+864% 등) 은 빼고
+                continue
+            pct_sum, sec_sum = pct_sum + p, sec_sum + s
+            played += 1 if p > 0 else 0
+        rate_week = pct_sum / (sec_sum / 3600) if sec_sum >= 1800 and pct_sum > 0 else None
+        per_day = pct_sum / played if played else None
+        return {"rate_today": rate_today, "rate_week": rate_week, "per_day": per_day}
+
     def snapshot(self):
         return {"pct": self.last[1] if self.last else None, "gained_pct": self.gained_pct,
                 "gained_exp": self.gained_exp, "levels": self.levels,
-                "hunt_seconds": self.hunt_seconds, "sol_erda": self.sol_erda, "frag_last": self.frag_last}
+                "hunt_seconds": self.hunt_seconds, "sol_erda": self.sol_erda, "frag_last": self.frag_last,
+                **self.efficiency()}
+
+
+def fmt_hours(h):
+    """예상 시간: 40분 / 3시간 20분 / 12시간 / 130시간."""
+    m = int(round(h * 60))
+    if m < 60:
+        return f"{max(1, m)}분"
+    if m < 600:
+        return f"{m // 60}시간" + (f" {m % 60}분" if m % 60 else "")
+    return f"{int(round(h))}시간"
+
+
+def level_eta(snap):
+    """다음 레벨까지: 최근 7일 사냥 속도로 '사냥 약 N시간', 하루 평균으로 '약 M일'. 모르면 ''."""
+    pct, rate, per_day = snap.get("pct"), snap.get("rate_week"), snap.get("per_day")
+    if pct is None or not rate:
+        return ""
+    left = max(0.0, 100.0 - pct)
+    text = f"다음 레벨까지 사냥 {fmt_hours(left / rate)}"
+    if per_day:
+        days = left / per_day
+        text += f" (하루 평균이면 {'하루 안' if days < 1 else f'약 {math.ceil(days)}일'})"
+    return text
 
 
 def set_w(widget, **kw):
@@ -2138,7 +2180,11 @@ class App:
 
         # --- 최근 7일 (표만)
         card = self.card(self.right)
-        ctk.CTkLabel(card, text="최근 7일", font=f(12, True), text_color=C["text"]).pack(anchor="w", padx=14, pady=(10, 4))
+        wrow = ctk.CTkFrame(card, fg_color="transparent")
+        wrow.pack(fill="x", padx=14, pady=(10, 4))
+        ctk.CTkLabel(wrow, text="최근 7일", font=f(12, True), text_color=C["text"]).pack(side="left")
+        self.week_label = ctk.CTkLabel(wrow, text="", font=f(11), text_color=C["sub"])   # 7일 사냥 효율
+        self.week_label.pack(side="left", padx=8)
         tbl = ctk.CTkFrame(card, fg_color="transparent")
         tbl.pack(fill="x", padx=14, pady=(0, 10))
         for col, w in enumerate((190, 200, 190, 150)):
@@ -2383,7 +2429,9 @@ class App:
         if snap is None:
             snap = self.stats.snapshot()
         put("gain", f"+{snap['gained_pct']:.3f}%", fmt_korean(snap["gained_exp"]) if snap["gained_exp"] else " ")
-        put("time", fmt_duration(snap["hunt_seconds"]), "실제로 사냥한 시간")
+        rt = snap.get("rate_today")
+        put("time", fmt_duration(snap["hunt_seconds"]),
+            f"시간당 +{rt:.3f}%" if rt is not None else "실제로 사냥한 시간")
         put("frag", f"+{snap['sol_erda']}개",
             f"지금 {snap['frag_last']}개" if snap["frag_last"] is not None else "솔 에르다 창을 찾는 중")
         parts = []
@@ -2391,6 +2439,9 @@ class App:
             parts.append(f"지금 {snap['pct']:.3f}%")
         if snap["levels"]:
             parts.append(f"레벨업 {snap['levels']}번!")
+        eta = level_eta(snap)
+        if eta:
+            parts.append(eta)
         set_w(self.level_label, text=" · ".join(parts))
         if time.time() - self.hist_shown > 5:
             self.show_history()
@@ -2495,6 +2546,13 @@ class App:
 
     def show_history(self):
         self.hist_shown = time.time()
+        e = self.stats.efficiency()
+        parts = []
+        if e["rate_week"]:
+            parts.append(f"시간당 +{e['rate_week']:.3f}%")
+        if e["per_day"]:
+            parts.append(f"사냥한 날 하루 평균 +{e['per_day']:.2f}%")
+        set_w(self.week_label, text=" · ".join(parts))
         days = "월화수목금토일"
         import datetime
         for i, ((d, rec), cells) in enumerate(zip(self.stats.recent(7), self.hist_rows)):
