@@ -4,6 +4,8 @@ __pycache__/
 today.json
 config.json
 history.json
+history.bak.json
+*.json.tmp
 errors.txt
 # 내 캐릭터 (넥슨 오픈 API 키 · 받은 기록 · 캐릭터 그림)
 nexon_api_key.txt

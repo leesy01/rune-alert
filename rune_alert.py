@@ -62,7 +62,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.5"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.6"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -160,6 +160,25 @@ def log_error(where):
             f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {where}\n{traceback.format_exc()}\n")
     except Exception:
         pass
+
+
+_write_lock = threading.Lock()
+
+
+def write_safely(path, text):
+    """옆에 새로 쓴 뒤 바꿔치기한다: 저장하는 중에 PC 가 꺼져도 원래 파일이 깨지지 않게."""
+    with _write_lock:
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as fp:
+                fp.write(text)
+                fp.flush()
+                os.fsync(fp.fileno())
+            tmp.replace(path)
+        except OSError:                 # 백신 등이 파일을 잡고 있으면 예전처럼 바로 쓴다
+            path.write_text(text, encoding="utf-8")
+
+
 CONFIG_PATH = DATA_DIR / "config.json"
 SOUNDS_DIR = APP_DIR / "sounds"     # 여기에 .wav 를 넣으면 알림 소리 목록에 나타난다
 EXP_VOICE = APP_DIR / "voices" / "exp_stop.wav"   # "경험치가 오르지 않고 있어요!" (MeloTTS 목소리)
@@ -292,7 +311,7 @@ def load_config():
 
 
 def save_config(cfg):
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_safely(CONFIG_PATH, json.dumps(cfg, ensure_ascii=False, indent=2))
 
 
 # ---------------------------------------------------------------- 알림 소리
@@ -652,6 +671,7 @@ def _read_exp_scaled(strip, k):
 
 STATS_PATH = DATA_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
 HISTORY_PATH = DATA_DIR / "history.json"   # 날짜별 사냥 기록 {"2026-12-10": {...}}
+HISTORY_BACKUP = DATA_DIR / "history.bak.json"   # 앱을 켤 때마다 남기는 복사본 (history.json 이 깨졌을 때)
 HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda", "main_seconds")
 # main_seconds = 사냥 시간 중 본캐로 사냥한 시간 (경험치 %는 본캐만 세므로 시간당 효율은 이걸로 나눈다).
 # 1.2.4 전 기록엔 없어서 hunt_seconds 로 채운다.
@@ -691,15 +711,29 @@ class HuntStats:
         self.history = {}
         self.frag_last = None       # 마지막으로 읽은 조각 수 (날이 바뀌어도 이어서 쓴다)
         self.frag_drop, self.frag_drop_val = 0, None
+        self.frag_alt = None        # 부캐의 마지막 조각 수 (본캐와 따로: 캐릭을 바꿀 때 생기는 차이를 안 세게)
         self.main_need = None           # 본캐의 필요 경험치 (날이 바뀌어도 이어서 씀 — 부캐로 하루를 시작해도 본캐만 세게)
         self.cand = None                # 본캐와 다른 캐릭으로 보이는 마지막 값 (두 번 연달아 같아야 믿음)
         self.on_main = None             # 지금 본캐로 사냥 중인지 (None = 아직 모름 → 본캐로 침)
-        try:
-            self.history = clean_history(json.loads(HISTORY_PATH.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+        self.load_history()
         self.clear()
         self.load()
+
+    def load_history(self):
+        """지난 기록. 파일이 깨졌으면 지난번 켤 때 남긴 복사본에서 되살린다."""
+        for path in (HISTORY_PATH, HISTORY_BACKUP):
+            try:
+                text = path.read_text(encoding="utf-8")
+                self.history = clean_history(json.loads(text))
+            except Exception:
+                continue
+            if self.history:
+                if path == HISTORY_PATH:
+                    try:
+                        write_safely(HISTORY_BACKUP, text)
+                    except Exception:
+                        pass
+                return
 
     def reset(self):
         self.clear()
@@ -729,12 +763,12 @@ class HuntStats:
                                                                 and all(_num(x) for x in d[k])):
                     del d[k]
             if isinstance(d.get("date"), str) and d["date"] != today_str() \
-                    and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) > 0:
+                    and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) + d.get("sol_erda", 0) > 0:
                 self.history[d["date"]] = fill_main_seconds({k: d.get(k, 0) for k in HISTORY_KEYS},
                                                             "main_seconds" in d)   # 앱을 끈 채 날이 바뀜
                 self.save_history()
-                self.frag_last = d.get("frag_last")
-                self.main_need = d.get("main_need")
+            self.frag_last = d.get("frag_last")         # 어제 사냥을 안 했어도 기준은 이어 간다
+            self.main_need = d.get("main_need")
             if d.get("date") == today_str():
                 for k in self.FIELDS:
                     if k in d:
@@ -746,8 +780,7 @@ class HuntStats:
 
     def save(self):
         try:
-            STATS_PATH.write_text(json.dumps({k: getattr(self, k) for k in self.FIELDS},
-                                             ensure_ascii=False), encoding="utf-8")
+            write_safely(STATS_PATH, json.dumps({k: getattr(self, k) for k in self.FIELDS}, ensure_ascii=False))
         except Exception:
             pass
         if self.hunt_seconds or self.gained_pct or self.sol_erda or self.date in self.history:
@@ -757,7 +790,7 @@ class HuntStats:
     def save_history(self):
         try:
             keep = dict(sorted(self.history.items())[-400:])     # 1년 남짓만
-            HISTORY_PATH.write_text(json.dumps(keep, ensure_ascii=False, indent=1), encoding="utf-8")
+            write_safely(HISTORY_PATH, json.dumps(keep, ensure_ascii=False, indent=1))
             self.history = keep
         except Exception:
             pass
@@ -784,15 +817,20 @@ class HuntStats:
     def update_frag(self, n):
         """조각 개수를 읽을 때마다: 늘어난 만큼 더한다 (쓴 조각은 빼지 않음). 줄어든 값은 4번 연달아 읽혀야 믿는다
         — 잘못 읽어 잠깐 줄었다 돌아오면 그만큼 얻은 걸로 세지 않게."""
-        if self.frag_last is not None and n < self.frag_last:
+        on_main = self.on_main is not False
+        last = self.frag_last if on_main else self.frag_alt
+        if last is not None and n < last:
             self.frag_drop = (self.frag_drop + 1) if self.frag_drop_val == n else 1
             self.frag_drop_val = n
             if self.frag_drop < 4:
                 return
         self.frag_drop, self.frag_drop_val = 0, None
-        if self.frag_last is not None and 0 < n - self.frag_last <= 30:
-            self.sol_erda += n - self.frag_last
-        self.frag_last = n
+        if last is not None and 0 < n - last <= 30:
+            self.sol_erda += n - last
+        if on_main:
+            self.frag_last = n
+        else:
+            self.frag_alt = n
 
     @staticmethod
     def _same_need(n1, p1, n2, p2):
@@ -2308,6 +2346,11 @@ class App:
             sub = ctk.CTkLabel(cell, text=" ", font=f(11), text_color=C["sub"], height=16)
             sub.pack(anchor="w", padx=12, pady=(0, 12))
             self.stat_values[key] = (val, sub)
+            if key == "frag":
+                ctk.CTkButton(cell, text="고치기", width=48, height=20, corner_radius=10, font=f(10),
+                              fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"],
+                              text_color=C["accent_text"],
+                              command=self.edit_frag).place(relx=1.0, x=-8, y=10, anchor="ne")
 
         # --- 최근 7일 (표만)
         card = self.card(self.right)
@@ -2560,7 +2603,22 @@ class App:
         if detail is not None:
             set_w(self.detail, text=detail)
 
+    def edit_frag(self):
+        """오늘 얻은 조각 수를 직접 맞춘다 (여기서부터 이어서 센다)."""
+        from tkinter import simpledialog
+        n = simpledialog.askinteger("솔 에르다 조각", "오늘 얻은 조각은 모두 몇 개인가요?\n(여기서부터 이어서 세요)",
+                                    parent=self.root, initialvalue=self.stats.sol_erda, minvalue=0, maxvalue=9999)
+        if n is not None:
+            self.stats.sol_erda = n
+            self.stats.save()
+            self.hist_shown = 0.0
+            self.show_stats(None)
+
     def reset_stats(self):
+        from tkinter import messagebox
+        if not messagebox.askyesno("오늘 기록 초기화", "오늘 사냥 기록(경험치 · 사냥 시간 · 조각)을 모두 지울까요?\n"
+                                   "되돌릴 수 없어요.", parent=self.root, default="no", icon="warning"):
+            return
         self.hist_shown = 0.0
         self.stats.reset()
         self.stats.main_need = None         # 초기화하면 본캐도 다시 정한다 (본캐를 바꿨을 때)
