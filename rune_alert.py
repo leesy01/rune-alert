@@ -1344,7 +1344,7 @@ def find_rune_buff(full):
     return found
 
 
-# ---------------------------------------------------------------- 솔 에르다 조각 (Windows 글자 인식)
+# ---------------------------------------------------------------- 솔 에르다 조각 · 캐릭터 이름 읽기
 # 화면 아래 솔 에르다 창의 오른쪽 숫자를 읽는다.
 
 try:
@@ -1423,10 +1423,6 @@ def match_character(level, ocr_name, account):
     return scored[0][1]
 
 
-DIGIT_LOOKALIKE = str.maketrans({"H": "4", "O": "0", "o": "0", "D": "0", "l": "1", "I": "1", "|": "1",
-                                 "S": "5", "s": "5", "B": "8", "Z": "2", "z": "2", "G": "6", "q": "9"})
-
-
 def _load_asset(name):
     try:
         return cv2.imdecode(np.fromfile(str(ASSETS / name), np.uint8), cv2.IMREAD_COLOR)
@@ -1436,13 +1432,6 @@ def _load_asset(name):
 
 SOL_CLOSE = _load_asset("sol_close.png")     # 솔 에르다 창 오른쪽 위 × (게이지가 얼마나 찼든 그대로라 먼저 찾는다)
 SOL_GAUGE = _load_asset("sol_gauge.png")     # 솔 에르다 창의 게이지 막대 왼쪽 끝 (× 가 가려졌을 때)
-
-
-def _white_text(img, thr=170):
-    """흰 글자만 검게, 나머지는 하얗게 (보라 테두리 · 배경 제거)."""
-    m = 255 - (img.min(axis=2) > thr).astype(np.uint8) * 255
-    m = cv2.copyMakeBorder(m, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
-    return cv2.cvtColor(m, cv2.COLOR_GRAY2BGR)
 
 
 def _col_spans(mask):
@@ -1466,9 +1455,9 @@ _SOL_SEEN = {}      # {화면 크기: (찾은 표시 번호, x, y)} — 마지�
 
 def read_fragments(full, ui=None, s=1.0):
     """솔 에르다 창 오른쪽의 조각 개수. 창이 없거나 못 읽으면 None.
-    글자 인식이 짧은 숫자('21')는 잘 못 읽어서, 같은 글꼴인 왼쪽 게이지의 '/1000' 을 뒤에 붙여 '21/1000' 으로 읽는다.
+    글자 인식은 이 작은 글꼴을 자주 틀려서 숫자 모양과 직접 비교한다.
     큰 화면(s > 1)은 ui(768 높이로 줄인 화면)에서 창을 찾고 글자는 원래 화면(full)에서 읽는다."""
-    if SOL_GAUGE is None or SOL_CLOSE is None or _OCR is None or full is None:
+    if SOL_GAUGE is None or SOL_CLOSE is None or full is None:
         return None
     ui = full if ui is None else ui
     H = ui.shape[0]
@@ -1518,15 +1507,33 @@ def read_fragments(full, ui=None, s=1.0):
         if X < 0:
             band = cv2.copyMakeBorder(band, 0, 0, -X, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
         return _read_count_scaled(band, [(a + split, b + split) for a, b in right], s)
-    count = row[:, max(split, split + right[0][0] - 2):split + right[-1][1] + 2]
-    tail = row[:, left[-5][0]:left[-1][1] + 2]          # '/1000'
-    img = _white_text(np.hstack([count, np.zeros((rh, 3, 3), np.uint8), tail]), wt)
-    for scale in (2, 3):
-        t = "".join(ocr_lines(img, scale)).replace(" ", "").translate(DIGIT_LOOKALIKE)   # 픽셀 글꼴 4 → 'H' 등
-        mm = re.fullmatch(r"(\d{1,4})/\d+", t)
-        if mm:
-            return int(mm.group(1))
-    return None
+    return _read_count_pixels(m[:, split:], right)
+
+
+# 1:1 화면 솔 에르다 창 숫자 모양 (세로 5px, 1 은 왼쪽 빈칸 없이)
+SOL_DIGITS = {ch: np.array([[c == "#" for c in ln] for ln in rows.split()]) for ch, rows in {
+    "0": ".###. #...# #...# #...# .###.", "1": "## .# .# .# .#",
+    "2": "####. ....# .###. #.... #####", "3": "####. ....# .###. ....# ####.",
+    "4": "#...# #...# ##### ....# ....#", "5": "##### #.... ####. ....# ####.",
+    "6": ".###. #.... ####. #...# .###.", "7": "#### ...# ...# ..#. ..#.",
+    "8": ".###. #...# .###. #...# .###.", "9": ".###. #...# .#### ....# .###."}.items()}
+
+
+def _read_count_pixels(mask, spans):
+    """1:1 화면의 조각 개수. mask: 흰 글자 자리, spans: 숫자 칸 [(시작 x, 끝 x)].
+    예전엔 Windows 글자 인식을 썼는데 64 → 54, 57 → 51, 70 → 10 처럼 늘 똑같이 틀리는 숫자가 있어서,
+    줄었다가 돌아온 만큼을 얻은 조각으로 더 셌다. 픽셀이 1개 넘게 다르거나 둘과 똑같이 비슷하면 안 읽는다."""
+    ys = np.flatnonzero(mask.any(axis=1))
+    if not 1 <= len(spans) <= 4 or len(ys) == 0 or ys[-1] - ys[0] != 4:
+        return None
+    text = ""
+    for a, b in spans:
+        g = mask[ys[0]:ys[0] + 5, a:b]
+        near = sorted((int((g != t).sum()), ch) for ch, t in SOL_DIGITS.items() if t.shape == g.shape)
+        if not near or near[0][0] > 1 or (len(near) > 1 and near[0][0] == near[1][0]):
+            return None
+        text += near[0][1]
+    return int(text)
 
 
 def _load_sol_digits():
