@@ -62,7 +62,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.6"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.7"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -710,7 +710,8 @@ class HuntStats:
     def __init__(self):
         self.history = {}
         self.frag_last = None       # 마지막으로 읽은 조각 수 (날이 바뀌어도 이어서 쓴다)
-        self.frag_drop, self.frag_drop_val = 0, None
+        self.frag_wait = None       # 갑자기 바뀐 조각 수를 지켜보는 중: [처음 값, 마지막 값, 읽은 횟수, 본캐인지]
+        self.frag_seen = False      # 앱을 켠 뒤 조각 기준을 한 번이라도 확인했는지
         self.frag_alt = None        # 부캐의 마지막 조각 수 (본캐와 따로: 캐릭을 바꿀 때 생기는 차이를 안 세게)
         self.main_need = None           # 본캐의 필요 경험치 (날이 바뀌어도 이어서 씀 — 부캐로 하루를 시작해도 본캐만 세게)
         self.cand = None                # 본캐와 다른 캐릭으로 보이는 마지막 값 (두 번 연달아 같아야 믿음)
@@ -748,6 +749,7 @@ class HuntStats:
         self.hunt_seconds = 0.0
         self.main_seconds = 0.0     # 그중 본캐로 사냥한 시간
         self.sol_erda = 0           # 오늘 얻은 솔 에르다 조각
+        self.frag_before = None     # 조각이 줄기 직전 (조각 수, 그때 오늘 얻은 수, 본캐인지, 시각)
 
     def load(self):
         try:
@@ -815,18 +817,43 @@ class HuntStats:
         return False
 
     def update_frag(self, n):
-        """조각 개수를 읽을 때마다: 늘어난 만큼 더한다 (쓴 조각은 빼지 않음). 줄어든 값은 4번 연달아 읽혀야 믿는다
-        — 잘못 읽어 잠깐 줄었다 돌아오면 그만큼 얻은 걸로 세지 않게."""
+        """조각 개수를 읽을 때마다(3초): 늘어난 만큼 더한다 (쓴 조각은 빼지 않음).
+        줄었거나 한꺼번에 6개 넘게 늘었으면 5번(약 15초) 이어질 때만 믿는다 — 그사이 경험치로 캐릭을 바꾼 건지 알 수 있고,
+        잠깐 잘못 읽은 값은 원래대로 돌아온다. 지켜보는 동안 얻은 조각도 센다."""
         on_main = self.on_main is not False
         last = self.frag_last if on_main else self.frag_alt
-        if last is not None and n < last:
-            self.frag_drop = (self.frag_drop + 1) if self.frag_drop_val == n else 1
-            self.frag_drop_val = n
-            if self.frag_drop < 4:
-                return
-        self.frag_drop, self.frag_drop_val = 0, None
-        if last is not None and 0 < n - last <= 30:
-            self.sol_erda += n - last
+        if last is None or 0 <= n - last <= 5:              # 평소
+            self.frag_wait = None
+            if last is not None:
+                self.sol_erda += n - last
+            self._set_frag(n, on_main)
+            return
+        w = self.frag_wait
+        if w is None or w[3] != on_main or n < w[1] or n - w[1] > 5 or (w[0] < last) != (n < last):
+            self.frag_wait = [n, n, 1, on_main]             # 처음 봤거나 또 튐 → 여기서부터 다시 지켜본다
+            return
+        w[1], w[2] = n, w[2] + 1
+        if w[2] < 5:
+            return
+        self.frag_wait = None
+        if n < last:                                        # 조각을 씀 → 쓴 뒤로 얻은 만큼만
+            # 줄어든 수가 원래 수의 한쪽 토막이면(152 → 15, 52) 숫자가 가려진 걸 수도 있으니 잠시 기억해 둔다
+            a, b = str(w[0]), str(last)
+            hidden = len(a) < len(b) and (b.startswith(a) or b.endswith(a))
+            self.frag_before = (last, self.sol_erda, on_main, time.time()) if hidden else None
+            self.sol_erda += n - w[0]
+        else:
+            b = self.frag_before
+            if b is not None and b[2] == on_main and 0 <= n - b[0] <= 30 and time.time() - b[3] < 600:
+                # 숫자 한 자리가 가려져 줄어 보였다가(152 → 15) 제자리로 돌아옴 → 줄기 전부터 이어서 센다
+                self.sol_erda = b[1] + n - b[0]
+                self.frag_before = None
+            elif n - last <= (300 if self.frag_seen else 30):   # 켜 둔 동안 창이 가려졌던 거면 많이 늘어도 센다
+                self.sol_erda += n - last
+        self._set_frag(n, on_main)
+
+    def _set_frag(self, n, on_main):
+        self.frag_seen = True
         if on_main:
             self.frag_last = n
         else:
@@ -2346,11 +2373,6 @@ class App:
             sub = ctk.CTkLabel(cell, text=" ", font=f(11), text_color=C["sub"], height=16)
             sub.pack(anchor="w", padx=12, pady=(0, 12))
             self.stat_values[key] = (val, sub)
-            if key == "frag":
-                ctk.CTkButton(cell, text="고치기", width=48, height=20, corner_radius=10, font=f(10),
-                              fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"],
-                              text_color=C["accent_text"],
-                              command=self.edit_frag).place(relx=1.0, x=-8, y=10, anchor="ne")
 
         # --- 최근 7일 (표만)
         card = self.card(self.right)
@@ -2602,17 +2624,6 @@ class App:
                                        border_color=color if state == "rune" else C["line"])
         if detail is not None:
             set_w(self.detail, text=detail)
-
-    def edit_frag(self):
-        """오늘 얻은 조각 수를 직접 맞춘다 (여기서부터 이어서 센다)."""
-        from tkinter import simpledialog
-        n = simpledialog.askinteger("솔 에르다 조각", "오늘 얻은 조각은 모두 몇 개인가요?\n(여기서부터 이어서 세요)",
-                                    parent=self.root, initialvalue=self.stats.sol_erda, minvalue=0, maxvalue=9999)
-        if n is not None:
-            self.stats.sol_erda = n
-            self.stats.save()
-            self.hist_shown = 0.0
-            self.show_stats(None)
 
     def reset_stats(self):
         from tkinter import messagebox
