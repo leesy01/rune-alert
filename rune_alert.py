@@ -6,6 +6,7 @@
 - 게임 메모리/입력에는 손대지 않고 화면 픽셀만 읽는다.
 """
 
+import collections
 import ctypes
 import ctypes.wintypes as wt
 import json
@@ -13,6 +14,7 @@ import math
 import re
 import os
 import shutil
+import statistics
 import tempfile
 import urllib.request
 import zipfile
@@ -62,7 +64,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.7"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.8"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -672,9 +674,11 @@ def _read_exp_scaled(strip, k):
 STATS_PATH = DATA_DIR / "today.json"   # 오늘 사냥 기록 (날짜가 바뀌면 새로 시작)
 HISTORY_PATH = DATA_DIR / "history.json"   # 날짜별 사냥 기록 {"2026-12-10": {...}}
 HISTORY_BACKUP = DATA_DIR / "history.bak.json"   # 앱을 켤 때마다 남기는 복사본 (history.json 이 깨졌을 때)
-HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda", "main_seconds")
+HISTORY_KEYS = ("gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda", "main_seconds", "hunt_pct")
 # main_seconds = 사냥 시간 중 본캐로 사냥한 시간 (경험치 %는 본캐만 세므로 시간당 효율은 이걸로 나눈다).
 # 1.2.4 전 기록엔 없어서 hunt_seconds 로 채운다.
+# hunt_pct = gained_pct 중 사냥으로 얻은 것 (퀘스트·보상, 앱을 끈 사이 오른 것은 빼고). 시간당 효율에 쓴다.
+# 1.2.8 전 기록엔 이 칸이 아예 없다 (0 으로 채우지 않는다 → efficiency 참고).
 
 
 def today_str():
@@ -689,7 +693,8 @@ def clean_history(h):
     """history.json 이 깨졌거나 칸이 빠져도 앱이 안 죽게: 날짜별로 숫자 칸만 남기고 없는 칸은 0."""
     if not isinstance(h, dict):
         return {}
-    return {d: fill_main_seconds({k: (rec.get(k) if _num(rec.get(k)) else 0) for k in HISTORY_KEYS},
+    return {d: fill_main_seconds({k: (rec.get(k) if _num(rec.get(k)) else 0) for k in HISTORY_KEYS
+                                  if k != "hunt_pct" or _num(rec.get(k))},
                                  "main_seconds" in rec)
             for d, rec in h.items() if isinstance(d, str) and isinstance(rec, dict)}
 
@@ -705,7 +710,7 @@ class HuntStats:
     """오늘 사냥 기록: 얻은 경험치, 사냥한 시간. 자정(24:00)에 초기화된다."""
 
     FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda",
-              "frag_last", "main_need", "main_seconds")
+              "frag_last", "main_need", "main_seconds", "hunt_pct")
 
     def __init__(self):
         self.history = {}
@@ -716,6 +721,9 @@ class HuntStats:
         self.main_need = None           # 본캐의 필요 경험치 (날이 바뀌어도 이어서 씀 — 부캐로 하루를 시작해도 본캐만 세게)
         self.cand = None                # 본캐와 다른 캐릭으로 보이는 마지막 값 (두 번 연달아 같아야 믿음)
         self.on_main = None             # 지금 본캐로 사냥 중인지 (None = 아직 모름 → 본캐로 침)
+        self.last_at = 0.0              # self.last 를 마지막으로 확인한 시각
+        self.steps = collections.deque(maxlen=60)   # 최근 사냥에서 1초에 얻은 경험치들 (퀘스트 보상을 가려내는 기준)
+        self.big_steps = 0              # 기준보다 훨씬 크게 오른 것이 이어진 횟수
         self.load_history()
         self.clear()
         self.load()
@@ -748,6 +756,10 @@ class HuntStats:
         self.levels = 0
         self.hunt_seconds = 0.0
         self.main_seconds = 0.0     # 그중 본캐로 사냥한 시간
+        self.hunt_pct = 0.0         # 얻은 경험치 중 사냥으로 얻은 것
+        self.pending = 0            # 얻었지만 아직 사냥인지 아닌지 안 정한 경험치
+        self.pending_secs = 0.0     # 그 경험치를 얻는 동안의 사냥 시간
+        self.odd = None             # 줄었거나 크게 뛴 값을 지켜보는 중: [첫 경험치, 첫 %, 마지막 경험치, 횟수, 이어서 본 건지]
         self.sol_erda = 0           # 오늘 얻은 솔 에르다 조각
         self.frag_before = None     # 조각이 줄기 직전 (조각 수, 그때 오늘 얻은 수, 본캐인지, 시각)
 
@@ -766,7 +778,7 @@ class HuntStats:
                     del d[k]
             if isinstance(d.get("date"), str) and d["date"] != today_str() \
                     and d.get("hunt_seconds", 0) + d.get("gained_pct", 0) + d.get("sol_erda", 0) > 0:
-                self.history[d["date"]] = fill_main_seconds({k: d.get(k, 0) for k in HISTORY_KEYS},
+                self.history[d["date"]] = fill_main_seconds({k: d.get(k, 0) for k in HISTORY_KEYS if k != "hunt_pct" or k in d},
                                                             "main_seconds" in d)   # 앱을 끈 채 날이 바뀜
                 self.save_history()
             self.frag_last = d.get("frag_last")         # 어제 사냥을 안 했어도 기준은 이어 간다
@@ -777,6 +789,8 @@ class HuntStats:
                         setattr(self, k, tuple(d[k]) if k == "last" and d[k] else d[k])
                 if "main_seconds" not in d:
                     self.main_seconds = self.hunt_seconds
+                if "hunt_pct" not in d:
+                    self.hunt_pct = self.gained_pct
         except Exception:
             pass
 
@@ -878,18 +892,21 @@ class HuntStats:
             if pct + 30 < last_pct and not same and last_need * 0.99 <= need <= last_need * 3:
                 # 레벨업: 99% → 0%, 필요 경험치는 늘어난다 (%가 0.0xx 면 오차가 커서 살짝 줄어 보일 수도 있음)
                 self.gained_pct += (100 - last_pct) + pct
-                self.gained_exp += int(max(0, last_need - last_exp)) + exp
+                self._gain(0, int(max(0, last_need - last_exp)) + exp)
                 self.levels += 1
                 self.last, self.main_need, self.cand = (exp, pct), need, None
+                self.last_at, self.odd = time.time(), None
                 self.on_main = True
                 return
             if same:
                 self.on_main = True
                 if last_pct <= pct < last_pct + 5 and exp >= last_exp:
-                    self.gained_pct += pct - last_pct
-                    self.gained_exp += exp - last_exp
+                    self._gain(pct - last_pct, exp - last_exp)
                     self.last, self.main_need, self.cand = (exp, pct), need, None
-                return                                   # 줄었거나 너무 튄 값 → 무시
+                    self.last_at, self.odd = time.time(), None
+                else:
+                    self._watch_odd(exp, pct, need)
+                return
         elif self.main_need and abs(need / self.main_need - 1) <= 0.002 + 0.0012 / pct:
             self.last, self.cand = (exp, pct), None      # 새 날 첫 값이 어제 본캐와 같은 캐릭 → 바로 이어서
             self.on_main = True
@@ -907,26 +924,87 @@ class HuntStats:
             self.last, self.main_need, self.cand = (exp, pct), need, None
         # 더 낮은 캐릭 = 부캐 → 무시. 본캐로 돌아오면 self.last 와 이어진다
 
+    def _gain(self, pct, exp):
+        self.gained_pct += pct
+        self.gained_exp += exp
+        self.pending += exp
+
+    def _watch_odd(self, exp, pct, need):
+        """같은 캐릭인데 경험치가 줄었거나(죽음) 한 번에 5% 넘게 오른 값. 잘못 읽은 것일 수 있으니
+        경험치와 %가 꼭 맞고, 거기서부터 계속 올라 3번 이어질 때만 새 기준으로 삼는다.
+        (예전엔 무시만 해서, 죽은 뒤엔 깎이기 전 경험치를 넘을 때까지 얻은 것이 하나도 안 세졌다)"""
+        last_exp, last_pct = self.last
+        tight = abs(need / (last_exp * 100 / last_pct) - 1) <= 1e-6 + 0.0006 / pct + 0.0006 / last_pct
+        if not tight or pct < last_pct - 10:
+            self.odd = None
+            return
+        o = self.odd
+        if o is None or exp < o[2] or pct - o[1] > 1 or (o[0] < last_exp) != (exp < last_exp):
+            self.odd = [exp, pct, exp, 1, time.time() - self.last_at < 30]
+            return
+        if exp > o[2]:
+            o[2], o[3] = exp, o[3] + 1
+        if o[3] < 3:
+            return
+        if o[0] > last_exp and o[4]:                      # 켜 둔 채로 크게 오름 (보상 등) → 오른 만큼 다 센다
+            self._gain(pct - last_pct, exp - last_exp)
+        else:                                             # 죽어서 깎임 → 깎인 뒤로 얻은 만큼만
+            self._gain(pct - o[1], exp - o[0])
+        self.last, self.main_need, self.cand = (exp, pct), need, None
+        self.last_at, self.odd = time.time(), None
+
+    def settle(self, gap=None):
+        """경험치가 오를 때마다: 그동안 얻은 경험치가 사냥으로 얻은 것인지 정한다.
+        gap = 사냥 시간으로 친 초. None 이면 사냥이 아님 (맵에 막 들어왔거나, 오래 쉬었거나, 앱을 켜기 전에 오른 것)."""
+        if gap is None:
+            self.pending, self.pending_secs = 0, 0.0
+            return
+        self.hunt_seconds += gap
+        if self.on_main is False:                         # 경험치 %는 본캐만 세니 효율도 본캐 시간으로
+            return
+        self.main_seconds += gap
+        self.pending_secs += gap
+        if self.pending <= 0 or not self.main_need:
+            return
+        rate = self.pending / max(1.0, self.pending_secs)
+        # 사냥터에서 퀘스트를 완료하면 몬스터 수백 마리만큼 한 번에 오른다 → 평소의 50배가 넘으면 사냥이 아님
+        if len(self.steps) < 5 or rate <= 50 * statistics.median(self.steps):
+            self.hunt_pct += self.pending * 100 / self.main_need
+            self.steps.append(rate)
+            self.big_steps = 0
+        else:
+            self.big_steps += 1
+            if self.big_steps >= 5:                       # 계속 이만큼 오르면 보상이 아니라 훨씬 센 사냥터 → 기준을 새로
+                self.steps.clear()
+                self.big_steps = 0
+        self.pending, self.pending_secs = 0, 0.0
+
     def efficiency(self, days=7):
         """사냥 효율: 오늘 시간당 %, 최근 days일 시간당 %, 하루 평균 % (사냥한 날만).
         시간당 값은 사냥 시간이 너무 짧으면 None (몇 분 사냥한 값으로는 들쭉날쭉해서)."""
-        rate_today = self.gained_pct / (self.main_seconds / 3600) if self.main_seconds >= 600 else None
-        pct_sum, sec_sum, played = 0.0, 0.0, 0
+        rate_today = self.hunt_pct / (self.main_seconds / 3600) if self.main_seconds >= 600 else None
+        pct_sum, played, rows = 0.0, 0, []
         for _d, rec in self.recent(days):
             if not rec:
                 continue
             p, s = rec.get("gained_pct", 0) or 0, rec.get("main_seconds", rec.get("hunt_seconds", 0)) or 0
             if p > 300:                  # 1.1.8 전 부캐 경험치를 잘못 센 날 (+864% 등) 은 빼고
                 continue
-            pct_sum, sec_sum = pct_sum + p, sec_sum + s
+            pct_sum += p
             played += 1 if p > 0 else 0
-        rate_week = pct_sum / (sec_sum / 3600) if sec_sum >= 1800 and pct_sum > 0 else None
+            rows.append((rec.get("hunt_pct", p), s, "hunt_pct" in rec))
+        # 1.2.8 전 기록은 퀘스트·보상 경험치가 섞여 있다 → 시간당 값이 다른 날의 3배가 넘는 날은 속도 계산에서 뺀다
+        rates = [p / s for p, s, _ in rows if s >= 600]
+        top = 3 * statistics.median(rates) if len(rates) >= 4 else float("inf")
+        rows = [(p, s) for p, s, split in rows if split or s < 600 or p / s <= top]
+        hunt_sum, sec_sum = sum(p for p, _ in rows), sum(s for _, s in rows)
+        rate_week = hunt_sum / (sec_sum / 3600) if sec_sum >= 1800 and hunt_sum > 0 else None
         per_day = pct_sum / played if played else None
         return {"rate_today": rate_today, "rate_week": rate_week, "per_day": per_day}
 
     def snapshot(self):
         return {"pct": self.last[1] if self.last else None, "gained_pct": self.gained_pct,
-                "gained_exp": self.gained_exp, "levels": self.levels,
+                "gained_exp": self.gained_exp, "levels": self.levels, "hunt_pct": self.hunt_pct,
                 "hunt_seconds": self.hunt_seconds, "main_seconds": self.main_seconds, "sol_erda": self.sol_erda, "frag_last": self.frag_last,
                 **self.efficiency()}
 
@@ -1722,7 +1800,7 @@ class Grabber:
         self.app = app
         self.sct = mss.MSS()
         self.stream = None
-        self.wgc_broken = WindowsCapture is None
+        self.wgc_retry_at = float("inf") if WindowsCapture is None else 0.0   # 이때까지는 호환 공유로
         self.box = None
         self.last_find = 0.0
         self.band = None
@@ -1744,14 +1822,15 @@ class Grabber:
                 return None, "선택한 창을 찾을 수 없어요 (닫혔나 봐요). 기다리는 중…", ""
             if user32.IsIconic(hwnd):
                 return None, "게임 창이 최소화돼 있어요. 창을 열어만 두면 다른 창에 가려져도 괜찮아요.", ""
-            if not self.wgc_broken and app.cfg.get("capture_mode", "wgc") == "wgc":
+            if time.time() >= self.wgc_retry_at and app.cfg.get("capture_mode", "wgc") == "wgc":
                 if self.stream is None or self.stream.hwnd != hwnd or self.stream.stale():
                     if self.stream:
                         self.stream.stop()
                     try:
                         self.stream = WindowStream(hwnd)
                     except Exception:
-                        self.stream, self.wgc_broken = None, True
+                        # 게임이 막 켜질 땐 잠깐 실패할 수 있다 → 30초 뒤 다시 (전엔 감시를 껐다 켤 때까지 호환 공유로 남았다)
+                        self.stream, self.wgc_retry_at = None, time.time() + 30
                 if self.stream is not None:
                     if self.stream.frame is None:
                         return None, "게임 화면을 받아오는 중…", ""
@@ -2647,7 +2726,11 @@ class App:
         set_w(self.record_title, text=f"오늘 사냥 기록 · {today}")
         if snap is None:
             snap = self.stats.snapshot()
-        put("gain", f"+{snap['gained_pct']:.3f}%", fmt_korean(snap["gained_exp"]) if snap["gained_exp"] else " ")
+        other = snap["gained_pct"] - snap["hunt_pct"]       # 퀘스트·보상, 앱을 끈 사이 오른 것
+        gain = [fmt_korean(snap["gained_exp"])] if snap["gained_exp"] else []
+        if other >= 0.01:
+            gain.append(f"사냥 외 +{other:.2f}%")
+        put("gain", f"+{snap['gained_pct']:.3f}%", " · ".join(gain) or " ")
         rt = snap.get("rate_today")
         subs = []
         if snap["hunt_seconds"] - snap.get("main_seconds", snap["hunt_seconds"]) >= 60:   # 부캐로도 사냥함
@@ -3480,10 +3563,8 @@ class App:
                                 exp_ref = band
                                 if real:
                                     gap = now - exp_last_change
-                                    if map_exp_changes >= 1 and gap <= HUNT_GAP_SECONDS:
-                                        self.stats.hunt_seconds += gap      # 같은 맵에서 연달아 오른 사이 시간 = 사냥한 시간
-                                        if self.stats.on_main is not False:  # 경험치 %는 본캐만 세니 효율도 본캐 시간으로
-                                            self.stats.main_seconds += gap
+                                    # 같은 맵에서 연달아 오른 사이 시간 = 사냥한 시간
+                                    self.stats.settle(gap if map_exp_changes >= 1 and gap <= HUNT_GAP_SECONDS else None)
                                     exp_last_change, exp_seen_change, exp_alerted_at = now, True, 0.0
                                     map_exp_changes += 1
                                     if map_exp_changes >= 2:
