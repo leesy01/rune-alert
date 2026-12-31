@@ -64,7 +64,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.9"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.10"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -711,7 +711,7 @@ class HuntStats:
     """오늘 사냥 기록: 얻은 경험치, 사냥한 시간. 자정(24:00)에 초기화된다."""
 
     FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda",
-              "frag_last", "main_need", "main_seconds", "hunt_pct", "hunt_frag")
+              "frag_last", "main_need", "main_seconds", "hunt_pct")
 
     def __init__(self):
         self.history = {}
@@ -762,8 +762,6 @@ class HuntStats:
         self.pending_secs = 0.0     # 그 경험치를 얻는 동안의 사냥 시간
         self.odd = None             # 줄었거나 크게 뛴 값을 지켜보는 중: [첫 경험치, 첫 %, 마지막 경험치, 횟수, 이어서 본 건지]
         self.sol_erda = 0           # 오늘 얻은 솔 에르다 조각
-        self.hunt_frag = 0          # 그중 사냥으로 얻은 것 (시간당 개수용 — 보상으로 한꺼번에 받은 것은 뺌)
-        self.frag_hunt_at = 0.0     # 조각을 마지막으로 확인했을 때의 사냥 시간
         self.frag_before = None     # 조각이 줄기 직전 (조각 수, 그때 오늘 얻은 수, 본캐인지, 시각)
 
     def load(self):
@@ -774,7 +772,7 @@ class HuntStats:
             for k in list(d):                   # 숫자여야 할 칸에 이상한 값이 있으면 버린다
                 if k in HISTORY_KEYS and not _num(d[k]):
                     del d[k]
-                elif k in ("frag_last", "main_need", "hunt_frag") and d[k] is not None and not _num(d[k]):
+                elif k in ("frag_last", "main_need") and d[k] is not None and not _num(d[k]):
                     del d[k]
                 elif k == "last" and d[k] is not None and not (isinstance(d[k], list) and len(d[k]) == 2
                                                                 and all(_num(x) for x in d[k])):
@@ -794,9 +792,6 @@ class HuntStats:
                     self.main_seconds = self.hunt_seconds
                 if "hunt_pct" not in d:
                     self.hunt_pct = self.gained_pct
-                if self.hunt_frag is None or "hunt_frag" not in d:
-                    self.hunt_frag = self.sol_erda
-                self.frag_hunt_at = self.hunt_seconds
         except Exception:
             pass
 
@@ -837,22 +832,6 @@ class HuntStats:
         return False
 
     def update_frag(self, n):
-        """조각 개수를 읽을 때마다: 오늘 얻은 수에 더하고, 그중 사냥으로 얻은 것도 따로 센다.
-        사냥한 시간에 비해 너무 많이 늘었으면(시간당 90개 + 5개 넘게) 보상으로 받은 것."""
-        before = self.sol_erda
-        self._count_frag(n)
-        if self.frag_wait is not None:                      # 지켜보는 중 → 정해지면 그때 한꺼번에
-            return
-        gain = self.sol_erda - before
-        if gain <= 5 + 90 * max(0.0, self.hunt_seconds - self.frag_hunt_at) / 3600:
-            self.hunt_frag = max(0, self.hunt_frag + gain)
-        self.frag_hunt_at = self.hunt_seconds
-
-    def frag_rate(self):
-        """사냥 1시간에 얻는 조각 수. 사냥이 10분이 안 되면 None (들쭉날쭉해서)."""
-        return self.hunt_frag / (self.hunt_seconds / 3600) if self.hunt_seconds >= 600 else None
-
-    def _count_frag(self, n):
         """조각 개수를 읽을 때마다(3초): 늘어난 만큼 더한다 (쓴 조각은 빼지 않음).
         줄었거나 한꺼번에 6개 넘게 늘었으면 5번(약 15초) 이어질 때만 믿는다 — 그사이 경험치로 캐릭을 바꾼 건지 알 수 있고,
         잠깐 잘못 읽은 값은 원래대로 돌아온다. 지켜보는 동안 얻은 조각도 센다."""
@@ -1763,6 +1742,36 @@ def alert_potion(kind=None, sound=None):
 
 # ---------------------------------------------------------------- 화면 받아오기
 
+class BuffEnds:
+    """버프마다 끝날 시각을 기억해 둔다. 알림 시점에 아이콘이 가려져(맵 이동, 창·메시지에 덮임) 남은 시간을
+    못 읽어도 제때 알리려고 — 전에는 그 몇 초를 못 읽으면 알림 없이 지나갔다."""
+
+    def __init__(self):
+        self.ends = {}          # {아이콘 종류: (끝날 시각, 마지막으로 읽은 시각)}
+        self.told = {}          # {아이콘 종류: 이미 알린 끝날 시각}
+
+    def seen(self, kind, secs, now):
+        self.ends[kind] = (now + secs, now)
+
+    def tell(self, kind):
+        """이 버프는 알렸다 (같은 끝을 또 알리지 않게)."""
+        if kind in self.ends:
+            self.told[kind] = self.ends[kind][0]
+
+    def missed(self, kinds, visible, before, now, max_age):
+        """지금 안 보이는데 알림 시점이 된 버프의 끝날 시각. 없으면 None.
+        max_age 초 넘게 못 읽은 것은 다시 썼거나 캐릭터를 바꿨을 수 있어 믿지 않는다."""
+        for k in kinds:
+            end, read_at = self.ends.get(k, (0, 0))
+            if k in visible or not end - before <= now < end or now - read_at > max_age:
+                continue
+            if abs(end - self.told.get(k, 0)) < 15:
+                continue
+            self.told[k] = end
+            return end
+        return None
+
+
 class WindowStream:
     """한 창의 화면을 Windows 그래픽 캡처로 계속 받아온다. 다른 창이 위에 덮여 있어도
     그 창 자체의 화면이 들어온다 (최소화하면 새 화면이 오지 않음)."""
@@ -2087,16 +2096,14 @@ class PipWindow:
             val.pack(side="right", padx=S(10))
             self.buff_rows[kind] = {"box": box, "val": val, "shown": False}
 
-        # 오늘 얻은 조각 · 시간당 개수 (설정에서 끌 수 있음)
+        # 오늘 얻은 조각 (설정에서 끌 수 있음)
         self.frag_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
         self.frag_shown = False
         ctk.CTkLabel(self.frag_box, text="◆", font=f(15, True), text_color="#B9A2FF", width=S(22)).pack(
             side="left", padx=(S(8), 0), pady=S(6))
         ctk.CTkLabel(self.frag_box, text=" 조각", font=f(12, True), text_color=C["text"]).pack(side="left")
         self.frag_val = ctk.CTkLabel(self.frag_box, text="--", font=f(15, True), text_color=C["sub"])
-        self.frag_val.pack(side="right", padx=(S(6), S(10)))
-        self.frag_rate = ctk.CTkLabel(self.frag_box, text="", font=f(11), text_color=C["sub"])
-        self.frag_rate.pack(side="right")
+        self.frag_val.pack(side="right", padx=S(10))
 
         # 축복의 룬: 일반 룬을 몇 번 더 풀어야 하는지 (오른쪽 클릭으로 직접 맞추기)
         self.boost_box.pack_configure(pady=(0, S(6)))
@@ -2293,9 +2300,8 @@ class PipWindow:
                 set_w(row["box"], fg_color=C["field"])
             set_w(row["val"], text=val, text_color=vcolor)
         # --- 조각
-        fr = d.get("frag") if d else None
-        set_w(self.frag_val, text=f"{fr['today']}개" if fr else "--", text_color="#B9A2FF" if fr else C["sub"])
-        set_w(self.frag_rate, text=f"시간당 {fr['rate']:.0f}개" if fr and fr["rate"] is not None else "")
+        n = d.get("frag") if d else None
+        set_w(self.frag_val, text="--" if n is None else f"{n}개", text_color=C["sub"] if n is None else "#B9A2FF")
         set_w(self.box, border_color=border)
 
     def show_buff_rows(self):
@@ -3506,6 +3512,9 @@ class App:
         last_save = time.time()
         potion_cells, last_potion_find, last_potion_check, potion_key = [], 0.0, 0.0, None
         pstate = {}                       # 비약 종류별 알림 상태
+        ends = BuffEnds()                 # 버프마다 끝날 시각
+        mm_lost_at = None                 # 미니맵을 못 찾기 시작한 시각 (None = 보임)
+        mm_told = False                   # 미니맵이 안 보인다고 이미 알렸는지
         boost = {"secs": None, "at": 0.0, "seen": 0.0}   # 부스터: 마지막으로 읽은 초와 그 시각
         last_map_change = 0.0             # 맵을 옮긴 시각 (룬이 사라진 게 맵 이동 때문인지 구분)
         cd_icon_seen = None               # 룬 쿨타임 아이콘이 직전에 보였는지 (None = 아직 모름)
@@ -3628,6 +3637,16 @@ class App:
                             else:
                                 exp = ("wait", f"경험치 변화를 기다리는 중… ({fmt_secs(idle)})")
 
+                    # --- 사냥 중인데 미니맵이 30초 넘게 안 보임 → 룬이 떠도 모르니 한 번 알린다 (다시 보이면 처음부터)
+                    if mm is not None or not cfg["rune_enabled"]:
+                        mm_lost_at, mm_told = None, False
+                    elif bright:
+                        if mm_lost_at is None:
+                            mm_lost_at = now
+                        if not mm_told and now - mm_lost_at >= 30 and hunting_map and now - exp_last_change <= 10:
+                            mm_told = True
+                            self.root.after(0, self.alert_no_minimap)
+
                     # --- 사냥 기록: 숫자가 바뀌었을 때(또는 10초마다) 읽고, 실제로 사냥 중인 시간만 센다
                     stats = None
                     if self.stats.roll_day():               # 24:00 지나면 새 날
@@ -3702,17 +3721,28 @@ class App:
                                 secs_list.append(read_buff_seconds(full[Y:Y + n, X:X + n]))
                             else:
                                 secs_list.append(read_buff_seconds(full[y:y + 30, x:x + 30]))
+                        visible = {k for k, x, y in potion_cells if (x, y) in cells}
+                        for k, x, y in potion_cells:
+                            t = secs_list[cells.index((x, y))] if (x, y) in cells else None
+                            if t is not None:
+                                ends.seen(k, t, now)
                         known = [t for t in secs_list if t is not None]
                         secs = min(known) if known else None          # 가장 먼저 끝나는 것 기준
                         active = bool(cells)
                         if kind == "booster":
                             active, secs = self.booster_secs(ui, boost, now) if ps["enabled"] else (False, None)
+                            kinds, visible = ["booster"], {"booster"} if active else set()
+                            if active and secs is not None and boost["at"] == now:
+                                ends.seen("booster", secs, now)
                         status = "off" if not ps["enabled"] else ("watch" if active else "wait")
                         if ps["enabled"] and active:
                             if secs is not None and secs <= ps["before"]:
                                 st["low"] += 1
                                 st["low_seen"] = now
                                 status = "alert"
+                                for k in kinds:                  # 여기서 알리는 버프는 아래에서 또 알리지 않는다
+                                    if k in ends.ends and ends.ends[k][0] - now <= ps["before"] + 1 and (st["low"] >= 2 or st["alerted"]):
+                                        ends.tell(k)
                                 if st["low"] >= 2 and not st["alerted"]:
                                     st["alerted"], st["last"] = True, now
                                     alert_potion(kind, ps.get("sound"))
@@ -3721,6 +3751,11 @@ class App:
                                     alert_potion(kind, ps.get("sound"))
                             else:
                                 st["low"] = 0
+                        if ps["enabled"] and bright and not st["alerted"]:
+                            end = ends.missed(kinds, visible, ps["before"], now, 30 if kind == "booster" else 120)
+                            if end is not None:                  # 아이콘이 가려진 채 알림 시점이 됨
+                                st["alerted"], st["last"], st["low_seen"] = True, now, end
+                                alert_potion(kind, ps.get("sound"))
                         if st["alerted"] and now - st["low_seen"] > 5:     # 끝났거나 새로 씀
                             st["alerted"] = False
                         potion[kind] = {"icons": icons, "secs": secs, "status": status, "active": active}
@@ -3737,8 +3772,7 @@ class App:
                            "cd_left": cd_left if cd_on else None, "cd_total": RUNE_COOLDOWN,
                            "booster": potion.get("booster"), "booster_before": cfg["potion_settings"]["booster"]["before"],
                            "buffs": {k: potion.get(k) for k in BUFF_ROWS if k != "booster"},
-                           "frag": {"today": self.stats.sol_erda, "rate": self.stats.frag_rate()}
-                           if self.stats.frag_last is not None else None}
+                           "frag": self.stats.sol_erda if self.stats.frag_last is not None else None}
                     self.post(rune, exp, preview, stats, potion, pip)
                     time.sleep(cfg["interval"] if full is not None else 0.8)
                 except Exception:          # 한 번 오류가 나도 감시는 계속 (전에는 여기서 조용히 멈췄음)
@@ -3746,6 +3780,15 @@ class App:
                     time.sleep(1.0)
         finally:
             grabber.close()
+
+    def alert_no_minimap(self):
+        """사냥 중인데 미니맵이 안 보인다: 룬 알림이 안 울릴 수 있다고 소리와 트레이 알림으로 한 번 알린다."""
+        play_sound(POTION_SOUND)
+        if self.tray is not None:
+            try:
+                self.tray.notify("미니맵이 안 보여서 룬이 떠도 알려줄 수 없어요. 게임에서 미니맵을 열어 주세요.", "룬 알리미")
+            except Exception:
+                pass
 
     @staticmethod
     def booster_secs(full, boost, now):
@@ -3828,7 +3871,7 @@ class App:
         switch("auto_start", "켜면 바로 감시 시작", "앱을 켜자마자 미니맵을 지켜봐요", self.toggle_auto_start)
         section("PIP 창")
         switch("pip", "PIP 창 보이기", "게임 위에 룬 · 부스터 · 비약 · 축복의 룬을 띄워요", lambda: self.toggle_pip())
-        switch("pip_frag", "PIP 에 조각 보이기", "오늘 얻은 조각과 시간당 개수를 한 줄로 보여요", self.toggle_pip_frag)
+        switch("pip_frag", "PIP 에 조각 보이기", "오늘 얻은 솔 에르다 조각을 한 줄로 보여요", self.toggle_pip_frag)
         choice("크기", {"작게": "small", "보통": "normal", "크게": "large", "아주 크게": "xlarge"},
                "pip_size", "normal", self.rebuild_pip)
         choice("투명도", {"불투명": "solid", "보통": "normal", "옅게": "light", "더 옅게": "lighter"},
