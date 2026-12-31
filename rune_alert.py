@@ -64,7 +64,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.8"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.9"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -218,6 +218,7 @@ DEFAULT_CONFIG = {
     "pip_pos": None,            # PIP 창 위치 [x, y]
     "pip_size": "normal",       # PIP 크기 (PIP_SCALES)
     "pip_alpha": "normal",      # PIP 투명도 (PIP_ALPHAS)
+    "pip_frag": True,           # PIP 에 오늘 조각 줄 보이기
     "nexon_character": "",      # 내 캐릭터 창에서 고른 캐릭터 (넥슨 오픈 API)
     "nexon_world": None,        # 내 캐릭터 창 서버 고르기: None = 지금 캐릭터의 서버, "" = 전체
     "rune_used_at": None,       # 마지막으로 룬을 쓴 시각 (앱을 다시 켜도 15분 세기를 이어 간다)
@@ -710,7 +711,7 @@ class HuntStats:
     """오늘 사냥 기록: 얻은 경험치, 사냥한 시간. 자정(24:00)에 초기화된다."""
 
     FIELDS = ("date", "last", "gained_pct", "gained_exp", "levels", "hunt_seconds", "sol_erda",
-              "frag_last", "main_need", "main_seconds", "hunt_pct")
+              "frag_last", "main_need", "main_seconds", "hunt_pct", "hunt_frag")
 
     def __init__(self):
         self.history = {}
@@ -761,6 +762,8 @@ class HuntStats:
         self.pending_secs = 0.0     # 그 경험치를 얻는 동안의 사냥 시간
         self.odd = None             # 줄었거나 크게 뛴 값을 지켜보는 중: [첫 경험치, 첫 %, 마지막 경험치, 횟수, 이어서 본 건지]
         self.sol_erda = 0           # 오늘 얻은 솔 에르다 조각
+        self.hunt_frag = 0          # 그중 사냥으로 얻은 것 (시간당 개수용 — 보상으로 한꺼번에 받은 것은 뺌)
+        self.frag_hunt_at = 0.0     # 조각을 마지막으로 확인했을 때의 사냥 시간
         self.frag_before = None     # 조각이 줄기 직전 (조각 수, 그때 오늘 얻은 수, 본캐인지, 시각)
 
     def load(self):
@@ -771,7 +774,7 @@ class HuntStats:
             for k in list(d):                   # 숫자여야 할 칸에 이상한 값이 있으면 버린다
                 if k in HISTORY_KEYS and not _num(d[k]):
                     del d[k]
-                elif k in ("frag_last", "main_need") and d[k] is not None and not _num(d[k]):
+                elif k in ("frag_last", "main_need", "hunt_frag") and d[k] is not None and not _num(d[k]):
                     del d[k]
                 elif k == "last" and d[k] is not None and not (isinstance(d[k], list) and len(d[k]) == 2
                                                                 and all(_num(x) for x in d[k])):
@@ -791,6 +794,9 @@ class HuntStats:
                     self.main_seconds = self.hunt_seconds
                 if "hunt_pct" not in d:
                     self.hunt_pct = self.gained_pct
+                if self.hunt_frag is None or "hunt_frag" not in d:
+                    self.hunt_frag = self.sol_erda
+                self.frag_hunt_at = self.hunt_seconds
         except Exception:
             pass
 
@@ -831,6 +837,22 @@ class HuntStats:
         return False
 
     def update_frag(self, n):
+        """조각 개수를 읽을 때마다: 오늘 얻은 수에 더하고, 그중 사냥으로 얻은 것도 따로 센다.
+        사냥한 시간에 비해 너무 많이 늘었으면(시간당 90개 + 5개 넘게) 보상으로 받은 것."""
+        before = self.sol_erda
+        self._count_frag(n)
+        if self.frag_wait is not None:                      # 지켜보는 중 → 정해지면 그때 한꺼번에
+            return
+        gain = self.sol_erda - before
+        if gain <= 5 + 90 * max(0.0, self.hunt_seconds - self.frag_hunt_at) / 3600:
+            self.hunt_frag = max(0, self.hunt_frag + gain)
+        self.frag_hunt_at = self.hunt_seconds
+
+    def frag_rate(self):
+        """사냥 1시간에 얻는 조각 수. 사냥이 10분이 안 되면 None (들쭉날쭉해서)."""
+        return self.hunt_frag / (self.hunt_seconds / 3600) if self.hunt_seconds >= 600 else None
+
+    def _count_frag(self, n):
         """조각 개수를 읽을 때마다(3초): 늘어난 만큼 더한다 (쓴 조각은 빼지 않음).
         줄었거나 한꺼번에 6개 넘게 늘었으면 5번(약 15초) 이어질 때만 믿는다 — 그사이 경험치로 캐릭을 바꾼 건지 알 수 있고,
         잠깐 잘못 읽은 값은 원래대로 돌아온다. 지켜보는 동안 얻은 조각도 센다."""
@@ -2065,6 +2087,17 @@ class PipWindow:
             val.pack(side="right", padx=S(10))
             self.buff_rows[kind] = {"box": box, "val": val, "shown": False}
 
+        # 오늘 얻은 조각 · 시간당 개수 (설정에서 끌 수 있음)
+        self.frag_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
+        self.frag_shown = False
+        ctk.CTkLabel(self.frag_box, text="◆", font=f(15, True), text_color="#B9A2FF", width=S(22)).pack(
+            side="left", padx=(S(8), 0), pady=S(6))
+        ctk.CTkLabel(self.frag_box, text=" 조각", font=f(12, True), text_color=C["text"]).pack(side="left")
+        self.frag_val = ctk.CTkLabel(self.frag_box, text="--", font=f(15, True), text_color=C["sub"])
+        self.frag_val.pack(side="right", padx=(S(6), S(10)))
+        self.frag_rate = ctk.CTkLabel(self.frag_box, text="", font=f(11), text_color=C["sub"])
+        self.frag_rate.pack(side="right")
+
         # 축복의 룬: 일반 룬을 몇 번 더 풀어야 하는지 (오른쪽 클릭으로 직접 맞추기)
         self.boost_box.pack_configure(pady=(0, S(6)))
         self.bless_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
@@ -2259,19 +2292,30 @@ class PipWindow:
             else:
                 set_w(row["box"], fg_color=C["field"])
             set_w(row["val"], text=val, text_color=vcolor)
+        # --- 조각
+        fr = d.get("frag") if d else None
+        set_w(self.frag_val, text=f"{fr['today']}개" if fr else "--", text_color="#B9A2FF" if fr else C["sub"])
+        set_w(self.frag_rate, text=f"시간당 {fr['rate']:.0f}개" if fr and fr["rate"] is not None else "")
         set_w(self.box, border_color=border)
 
     def show_buff_rows(self):
-        """알림을 켠 비약 줄만 PIP 에 보이게 (설정에서 켜고 끄면 바로 따라감)."""
+        """알림을 켠 비약 줄과 조각 줄만 PIP 에 보이게 (설정에서 켜고 끄면 바로 따라감)."""
         S = self.S
+
+        def show(box, on, before):
+            if on:
+                box.pack(fill="x", padx=S(10), pady=(0, S(6)), before=before)
+            else:
+                box.pack_forget()
+        on = bool(self.app.cfg.get("pip_frag", True))
+        if on != self.frag_shown:
+            self.frag_shown = on
+            show(self.frag_box, on, self.bless_box)
         for kind, row in self.buff_rows.items():
             on = bool(self.app.cfg["potion_settings"][kind]["enabled"])
             if on != row["shown"]:
                 row["shown"] = on
-                if on:
-                    row["box"].pack(fill="x", padx=S(10), pady=(0, S(6)), before=self.bless_box)
-                else:
-                    row["box"].pack_forget()
+                show(row["box"], on, self.frag_box if self.frag_shown else self.bless_box)
 
 
 class App:
@@ -3692,7 +3736,9 @@ class App:
                     pip = {"rune": rune[0], "rune_on": rune_on, "cd_on": cd_on,
                            "cd_left": cd_left if cd_on else None, "cd_total": RUNE_COOLDOWN,
                            "booster": potion.get("booster"), "booster_before": cfg["potion_settings"]["booster"]["before"],
-                           "buffs": {k: potion.get(k) for k in BUFF_ROWS if k != "booster"}}
+                           "buffs": {k: potion.get(k) for k in BUFF_ROWS if k != "booster"},
+                           "frag": {"today": self.stats.sol_erda, "rate": self.stats.frag_rate()}
+                           if self.stats.frag_last is not None else None}
                     self.post(rune, exp, preview, stats, potion, pip)
                     time.sleep(cfg["interval"] if full is not None else 0.8)
                 except Exception:          # 한 번 오류가 나도 감시는 계속 (전에는 여기서 조용히 멈췄음)
@@ -3782,6 +3828,7 @@ class App:
         switch("auto_start", "켜면 바로 감시 시작", "앱을 켜자마자 미니맵을 지켜봐요", self.toggle_auto_start)
         section("PIP 창")
         switch("pip", "PIP 창 보이기", "게임 위에 룬 · 부스터 · 비약 · 축복의 룬을 띄워요", lambda: self.toggle_pip())
+        switch("pip_frag", "PIP 에 조각 보이기", "오늘 얻은 조각과 시간당 개수를 한 줄로 보여요", self.toggle_pip_frag)
         choice("크기", {"작게": "small", "보통": "normal", "크게": "large", "아주 크게": "xlarge"},
                "pip_size", "normal", self.rebuild_pip)
         choice("투명도", {"불투명": "solid", "보통": "normal", "옅게": "light", "더 옅게": "lighter"},
@@ -3867,11 +3914,16 @@ class App:
         if not ui or self.settings_win is None or not self.settings_win.winfo_exists():
             return
         for key, on in (("startup", get_startup()), ("auto_start", self.cfg.get("auto_start", True)),
-                        ("pip", self.pip is not None)):
+                        ("pip", self.pip is not None), ("pip_frag", self.cfg.get("pip_frag", True))):
             ui[key].select() if on else ui[key].deselect()
 
     def toggle_auto_start(self):
         self.cfg["auto_start"] = not self.cfg.get("auto_start", True)
+        save_config(self.cfg)
+        self.sync_settings()
+
+    def toggle_pip_frag(self):
+        self.cfg["pip_frag"] = not self.cfg.get("pip_frag", True)
         save_config(self.cfg)
         self.sync_settings()
 
