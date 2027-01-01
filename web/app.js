@@ -55,6 +55,7 @@ const draw = {
       if (u.popup && !draw.told) { draw.told = true; if (!dlg.open) { openUpdate(); send('update', {value: 'seen'}); } }
     }
     if (dlg.open && dlg.dataset.kind === 'update') u ? openUpdate() : dlg.close();
+    else if (dlg.open && dlg.dataset.kind === 'settings') u && u.busy ? openUpdate() : openSettings();   // 업데이트 버튼의 결과
   },
   map() {
     const m = S.map, a = S.app;
@@ -286,7 +287,7 @@ function openSettings() {
     <div><h3>작은 창</h3>${opt('pip', '게임 위에 작은 창 띄우기', '룬과 버프 남은 시간이 보여요')}${opt('pip_frag', '작은 창에 오늘 기록 보이기', '오늘 얻은 경험치와 솔 에르다 조각')}
     ${pick('pip_size', '크기', [['small', '작게'], ['normal', '보통'], ['large', '크게'], ['xlarge', '더 크게']])}${pick('pip_alpha', '투명도', [['solid', '없음'], ['normal', '조금'], ['light', '옅게'], ['lighter', '더 옅게']])}
     <h3>기록</h3><div class="opt"><div><b>오늘 기록 지우기</b><small>경험치, 사냥 시간, 조각이 0부터 시작해요</small></div><button class="btn" data-open="reset">지우기</button></div></div></div>
-    <div class="foot"><span class="sub">룬 알리미 ${esc(a.version)}</span></div>`);
+    <div class="foot"><span class="sub">룬 알리미 ${esc(a.version)}${a.check ? ` · ${esc(a.check)}` : ''}</span><button class="btn" data-update="check">업데이트</button></div>`);
 }
 let sources = null;
 function openSource() {

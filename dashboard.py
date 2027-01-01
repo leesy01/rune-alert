@@ -248,7 +248,7 @@ class Dashboard:
                 "exp": app.ui["exp"][0], "source": source, "waiting": bool(app.waiting_for_maple),
                 "max": bool(self.win and self.win.maximized()), "volume": int(cfg.get("volume", 80)),
                 "sound": next((n for n, p in e.list_sounds() if p.stem == cfg.get("sound")), "").split(" (")[0],
-                "pip": app.pip is not None,
+                "pip": app.pip is not None, "check": app.ui.get("check", ""),
                 "update": up and {"version": up["version"], "notes": up["notes"], "popup": up["popup"], "busy": up["busy"], "msg": up["msg"]}}
 
     @staticmethod
@@ -523,7 +523,9 @@ class Dashboard:
         self.app.open_character()
 
     def do_update(self, m):
-        if m.get("value") == "seen":                     # 안내창을 한 번 띄웠다 → 큰 창을 다시 열 때 또 띄우지 않게
+        if m.get("value") == "check":                    # 설정의 업데이트 버튼
+            self.app.update_now()
+        elif m.get("value") == "seen":                     # 안내창을 한 번 띄웠다 → 큰 창을 다시 열 때 또 띄우지 않게
             if self.app.ui["update"]:
                 self.app.ui["update"]["popup"] = False
         elif m.get("value") == "skip":

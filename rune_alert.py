@@ -66,7 +66,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.1.2"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.1.3"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -2351,6 +2351,34 @@ class App:
                 return                               # 인터넷이 안 되면 그냥 넘어감
             if info and info["version"] != self.cfg.get("skip_version"):
                 self.root.after(0, lambda: self.offer_update(info, popup))
+        threading.Thread(target=run, daemon=True).start()
+
+    def update_now(self):
+        """설정의 '업데이트' 버튼: GitHub 를 확인해서 새 버전이 있으면 바로 내려받아 설치한다 (건너뛴 버전도)."""
+        if self.ui.get("check") == "확인하는 중…" or (self.ui["update"] or {}).get("busy"):
+            return
+
+        def tell(text):
+            self.ui["check"] = text
+            self.dash.push()
+
+        def found(info):
+            if not (getattr(sys, "frozen", False) or os.environ.get("RUNE_ALERT_PRETEND_VERSION")):
+                tell(f"새 버전 {info['version']} 이 있어요 (코드로 실행 중이라 여기서는 설치 안 해요)")
+                return
+            tell("")
+            self.offer_update(info, popup=False)
+            self.start_update()
+
+        def run():
+            try:
+                info = fetch_latest_release()
+            except Exception:
+                self.root.after(0, lambda: tell("확인하지 못했어요. 인터넷 연결을 확인해 주세요"))
+                return
+            self.root.after(0, lambda: found(info) if info else tell("최신 버전이에요"))
+
+        tell("확인하는 중…")
         threading.Thread(target=run, daemon=True).start()
 
     def install_update(self, info, say, on_fail=None):
