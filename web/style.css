@@ -23,6 +23,12 @@ header button,header input,header label{app-region:no-drag}
 .chip{height:34px;padding:0 13px;border-radius:8px;background:var(--chip);font-weight:620;display:flex;align-items:center;gap:9px;white-space:nowrap}
 button.chip:hover{background:#2D3243}.chip.main{background:var(--text);color:var(--bg);font-weight:700}.chip.main:hover{background:#fff}
 .chip.new{background:var(--blue);color:#fff}.chip.new:hover{background:#5A9FFF}
+#sunday b{font-weight:620;max-width:330px;overflow:hidden;text-overflow:ellipsis}#sunday span{color:var(--sub);font-weight:600}#sunday span:empty,#sunday i{display:none}
+#sunday.fresh i{display:block;width:7px;height:7px;border-radius:50%;background:#FF5A64;margin-left:-2px}
+#sunday.today{background:var(--gold);color:var(--ink)}#sunday.today:hover{background:#FFDC6E}#sunday.today svg{stroke:var(--ink)}#sunday.today circle{fill:var(--ink)}#sunday.today span{color:var(--ink)}
+.sun{width:600px}.sun .when{font-size:14.5px;color:var(--soft);margin:2px 0 12px}.sun .when b{color:var(--gold);font-weight:720}
+.sun .pic{height:620px;overflow-y:auto;border-radius:10px;background:#12141C}.sun .pic img{width:100%;image-rendering:auto}
+.sun p{color:var(--sub);line-height:1.6;margin-top:6px}
 #vol .name{max-width:110px;overflow:hidden;text-overflow:ellipsis}#vol output{width:34px;text-align:right}
 #vol .mute{display:none}#vol.off .mute{display:block}#vol.off .wave{display:none}
 input[type=range]{appearance:none;width:84px;height:16px;background:none;cursor:pointer;--v:50%}

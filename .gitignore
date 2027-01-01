@@ -12,6 +12,8 @@ nexon_api_key.txt
 nexon_api_key.txt.bak
 nexon_growth.json
 nexon_images/
+# 받아 둔 썬데이 메이플 안내
+sunday/
 
 # exe 만들 때 생기는 것
 build/

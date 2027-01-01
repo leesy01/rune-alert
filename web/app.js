@@ -158,6 +158,14 @@ const draw = {
   },
   history() { if (S.today) { draw.level(); draw.week(); } },
   level() { if (S.today && S.history && S.character) level(); },
+  sunday() {
+    const u = S.sunday, el = $('#sunday'), now = u.on && u.days === 0;
+    el.className = `chip ${now ? 'today' : ''} ${u.on && u.fresh ? 'fresh' : ''}`;
+    el.querySelector('b').textContent = now ? `오늘 썬데이${u.lines.length ? ` · ${u.lines[0]}` : ' 메이플!'}` : u.on && u.lines.length ? `썬데이 · ${u.lines[0]}` : '썬데이 메이플';
+    el.querySelector('span').textContent = (u.on && u.lines.length > 1 ? `외 ${u.lines.length - 1}개  ` : '') + (!u.on || now ? '' : u.days === 1 ? '내일' : `${u.days}일 뒤`);
+    el.title = u.on ? [u.title, ...u.lines].join('\n') : '썬데이 메이플';
+    if (dlg.open && dlg.dataset.kind === 'sunday') openSunday();
+  },
   settings() { if (dlg.open && dlg.dataset.kind === 'settings') openSettings(); if (popKey) openRow(popKey); },
 };
 
@@ -299,6 +307,20 @@ function openUpdate() {
   show('update', `새 버전 ${esc(u.version)}이 나왔어요`, `<div class="notes">${esc(u.notes.replace(/[*\`]/g, '').trim() || '바뀐 내용이 적혀 있지 않아요.')}</div><p class="sub" style="width:520px;margin-top:12px">${esc(u.msg || '잠깐 꺼졌다가 새 버전으로 다시 켜져요. 기록과 설정은 그대로예요.')}</p>
     <div class="foot"><button class="btn" data-update="skip" ${u.busy ? 'disabled' : ''} style="margin-right:auto">이 버전 건너뛰기</button><button class="btn" data-close>나중에</button><button class="btn go" data-update="go" ${u.busy ? 'disabled' : ''}>업데이트</button></div>`);
 }
+function openSunday() {
+  const u = S.sunday;
+  if (!u) return;
+  const page = '<button class="btn" data-sunday="page">공식 페이지에서 보기</button>';
+  if (!u.on) {
+    show('sunday', '썬데이 메이플', `<div class="sun" style="width:440px"><p>${u.key ? '이번 썬데이 메이플이 아직 안 올라왔어요. 올라오면 여기에 저절로 보여요.' : '넥슨 오픈 API 키를 연결하면 이번 썬데이 혜택이 여기에 저절로 보여요 (무료).'}</p></div>
+      <div class="foot">${page}${u.key ? '' : '<button class="btn go" data-do="character" data-shut>연결하기</button>'}</div>`);
+    return;
+  }
+  const d = day(u.start), when = `${md(d)} ${WD[d.getDay()]}요일`;
+  show('sunday', esc(u.title), `<div class="sun"><div class="when">${when} · <b>${u.days === 0 ? '오늘이에요!' : u.days === 1 ? '내일이에요' : `${u.days}일 뒤`}</b>${u.lines.length ? ` · ${esc(u.lines.join(', '))}` : ''}</div>
+    ${u.images.length ? `<div class="pic" tabindex="0">${u.images.map(x => `<img src="${esc(x)}" alt="${esc([u.title, ...u.lines].join(', '))}">`).join('')}</div>` : '<p>안내 그림을 받지 못했어요. 공식 페이지에서 볼 수 있어요.</p>'}</div>
+    <div class="foot"><span class="sub">Data based on NEXON Open API</span>${page}</div>`);
+}
 let month = null;
 function openCalendar(move = 0) {
   if (!S.today) return;
@@ -329,9 +351,11 @@ document.addEventListener('click', e => {
   else if (b.id === 'settings') openSettings();
   else if (b.id === 'update') openUpdate();
   else if (b.id === 'calendar') openCalendar();
+  else if (b.id === 'sunday') { openSunday(); send('sunday'); }
+  else if (d.sunday) send('sunday', {value: d.sunday});
   else if (b.id === 'blessEdit') openBless();
   else if ('close' in d) dlg.close();
-  else if (d.do) send(d.do);
+  else if (d.do) { if ('shut' in d) dlg.close(); send(d.do); }
   else if (d.edit) d.edit === popKey ? closePop() : openRow(d.edit, b);
   else if (d.row) send('row', {key: d.row, what: 'on', value: on});
   else if (d.before) send('row', {key: row, what: 'before', value: +d.before});
@@ -371,7 +395,7 @@ function receive(m) {
   Object.assign(S, m);
   if (m.toast) { const t = $('#toast'); t.textContent = m.toast; t.classList.add('on'); clearTimeout(receive.t); receive.t = setTimeout(() => t.classList.remove('on'), 2200); }
   if (m.sources) { sources = m.sources; if (dlg.open && dlg.dataset.kind === 'source') openSource(); }
-  for (const k of ['app', 'map', 'rows', 'rune', 'character', 'today', 'history', 'settings']) if (m[k]) draw[k]();
+  for (const k of ['app', 'map', 'rows', 'rune', 'character', 'today', 'history', 'sunday', 'settings']) if (m[k]) draw[k]();
   if (m.app && !m.rune) draw.rune();
   if (m.app && !m.today && S.today) draw.today();
   if (m.app && !m.map && S.map && !S.map.img) draw.map();

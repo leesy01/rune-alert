@@ -30,8 +30,9 @@ import winsound
 from pathlib import Path
 
 import customtkinter as ctk
-from character_window import CharacterWindow, fetch_portrait, refresh_growth
+from character_window import ApiError, CharacterWindow, fetch_portrait, refresh_growth
 from dashboard import Dashboard
+import sunday
 from small_window import SmallWindow, view as small_view
 import cv2
 cv2.setNumThreads(1)
@@ -65,7 +66,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.0.0"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.1.0"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -235,6 +236,8 @@ DEFAULT_CONFIG = {
     "pip_size": "normal",       # PIP 크기 (PIP_SCALES)
     "pip_alpha": "normal",      # PIP 투명도 (PIP_ALPHAS)
     "pip_frag": True,           # PIP 에 오늘 조각 줄 보이기
+    "sunday_seen": None,        # 열어 본 썬데이 메이플 (새로 올라오면 점을 띄운다)
+    "sunday_told": None,        # 당일에 트레이로 알린 썬데이 메이플
     "nexon_character": "",      # 내 캐릭터 창에서 고른 캐릭터 (넥슨 오픈 API)
     "nexon_world": None,        # 내 캐릭터 창 서버 고르기: None = 지금 캐릭터의 서버, "" = 전체
     "rune_used_at": None,       # 마지막으로 룬을 쓴 시각 (앱을 다시 켜도 15분 세기를 이어 간다)
@@ -2088,6 +2091,7 @@ class App:
             self.set_state("search", "곧 감시를 시작해요")
             self.root.after(1000, lambda: None if self.running else self.start())
         self.root.after(1500, self.sync_character)
+        self.root.after(5000, self.sunday_loop)
 
     # ---- 큰 창
     def show_window(self):
@@ -2221,6 +2225,44 @@ class App:
     def update_portrait(self):
         """캐릭터가 바뀌었거나 새 기록을 받았다 → 큰 창의 캐릭터 칸을 다시 읽게."""
         self.dash.character_changed()
+        self.sync_sunday()                 # 방금 넥슨에 연결했을 수 있다
+
+    # ---- 썬데이 메이플
+    def sunday_loop(self):
+        self.root.after(10 * 60 * 1000, self.sunday_loop)
+        self.sync_sunday()
+        self.tell_sunday()
+
+    def sync_sunday(self):
+        """새 썬데이가 올라왔는지 뒤에서 본다 (실제로 넥슨에 묻는 것은 한 시간에 한 번)."""
+        if getattr(self, "_sunday_busy", False):
+            return
+        self._sunday_busy = True
+
+        def work():
+            try:
+                if sunday.refresh(DATA_DIR):
+                    self.root.after(0, self.tell_sunday)
+                    self.root.after(0, self.dash.push)
+            except (ApiError, OSError):
+                pass                               # 인터넷이 안 되거나 점검 중 → 다음에 다시
+            except Exception:
+                log_error("썬데이 메이플")
+            finally:
+                self._sunday_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def tell_sunday(self):
+        """썬데이 당일에 한 번만 트레이로 알린다."""
+        v = sunday.view(DATA_DIR, self.cfg.get("sunday_seen"))
+        if not v["on"] or v["days"] > 0 or self.cfg.get("sunday_told") == v["id"] or self.tray is None:
+            return
+        self.cfg["sunday_told"] = v["id"]
+        save_config(self.cfg)
+        try:
+            self.tray.notify(" · ".join(v["lines"]) or "어떤 혜택인지 큰 창에서 확인해 보세요", "오늘은 썬데이 메이플!")
+        except Exception:
+            pass
 
     def sync_character(self):
         """넥슨 API 로 연결해 뒀으면 하루에 한 번 레벨·전투력과 다른 캐릭터 그림을 새로 받는다 (뒤에서, 창이 없어도 조용히)."""

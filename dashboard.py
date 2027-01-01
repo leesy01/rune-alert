@@ -13,6 +13,7 @@ from pathlib import Path
 
 import cv2
 
+import sunday
 import webview
 from character_window import GrowthStore, ImageCache, fmt_power, main_characters
 
@@ -233,7 +234,8 @@ class Dashboard:
                 "history": {d: [round(r.get("gained_pct", 0) or 0, 3), round(r.get("hunt_seconds", 0) or 0),
                                 r.get("sol_erda", 0) or 0, r.get("levels", 0) or 0]
                             for d, r in app.stats.history.items() if d != app.stats.date},
-                "character": self.character(e, app, cfg), "settings": self.setting_state(e, app, cfg)}
+                "character": self.character(e, app, cfg), "sunday": sunday.view(e.DATA_DIR, cfg.get("sunday_seen")),
+                "settings": self.setting_state(e, app, cfg)}
 
     def app_state(self, e, app, cfg):
         t = app.target or {}
@@ -504,6 +506,17 @@ class Dashboard:
         n = m.get("value")
         if n is None or isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= 20:
             self.app.cfg["bless_count"] = n
+            self.save()
+
+    def do_sunday(self, m):
+        """썬데이 안내를 열어 봤다 → 새로 올라왔다는 점을 지운다. page: 공식 페이지를 브라우저로."""
+        e = self.engine()
+        if m.get("value") == "page":
+            webbrowser.open(sunday.page(e.DATA_DIR))
+            return
+        v = sunday.view(e.DATA_DIR, None)
+        if v["on"] and self.app.cfg.get("sunday_seen") != v["id"]:
+            self.app.cfg["sunday_seen"] = v["id"]
             self.save()
 
     def do_character(self, m):
