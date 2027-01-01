@@ -66,7 +66,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.1.1"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.1.2"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -2092,6 +2092,15 @@ class App:
             self.root.after(1000, lambda: None if self.running else self.start())
         self.root.after(1500, self.sync_character)
         self.root.after(5000, self.sunday_loop)
+        self.root.after(10000, self.day_loop)
+
+    def day_loop(self):
+        """감시를 쉬는 중에 자정을 넘겨도 새 날로 (감시 중에는 watch_loop 이 한다 — 안 그러면 어제 기록이 "오늘"로 남았다)."""
+        self.root.after(10000, self.day_loop)
+        if not self.running and self.stats.roll_day():
+            self.dash.push()
+            if self.pip is not None:
+                self.pip.refresh()
 
     # ---- 큰 창
     def show_window(self):

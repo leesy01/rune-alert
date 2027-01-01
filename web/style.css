@@ -107,7 +107,8 @@ section{padding:16px 22px}section+section{border-top:1px solid var(--line)}
 
 footer{height:30px;flex:none;position:relative;background:#23262F;border-top:1px solid #05060A;overflow:hidden}
 footer i{position:absolute;inset:0 auto 0 0;background:linear-gradient(180deg,#EEFF4D,#C3DC00 45%,#9DB800);box-shadow:2px 0 0 #F8FFB0;transition:width .4s}
-footer div{position:absolute;inset:0;display:grid;place-items:center;font-weight:750;letter-spacing:0;color:#12160A}footer.low div{color:#fff;text-shadow:0 0 3px #000,0 1px 2px #000}footer.none i{display:none}footer.none div{color:var(--sub);font-weight:550;text-shadow:none}
+footer b{position:absolute;top:0;bottom:0;background:linear-gradient(180deg,#FBFFE3,#EEFBB0 45%,#DCEF8C);transition:left .4s,width .4s}
+footer div{white-space:pre;position:absolute;inset:0;display:grid;place-items:center;font-weight:750;letter-spacing:0;color:#12160A}footer.low div{color:#fff;text-shadow:0 0 3px #000,0 1px 2px #000}footer.none i,footer.none b{display:none}footer.none div{color:var(--sub);font-weight:550;text-shadow:none}
 #frame{position:absolute;inset:0;z-index:5;pointer-events:none}.runeon #frame{box-shadow:inset 0 0 0 3px var(--gold)}
 #toast{position:absolute;left:50%;bottom:48px;transform:translate(-50%,10px);background:var(--text);color:var(--bg);font-weight:650;padding:11px 18px;border-radius:9px;opacity:0;transition:.18s;pointer-events:none;z-index:9}#toast.on{opacity:1;transform:translate(-50%,0)}
 

@@ -52,7 +52,7 @@ const draw = {
     $('#update').hidden = !u;
     if (u) {
       $('#update').textContent = `새 버전 ${u.version}`;
-      if (u.popup && !draw.told) { draw.told = true; if (!dlg.open) openUpdate(); }
+      if (u.popup && !draw.told) { draw.told = true; if (!dlg.open) { openUpdate(); send('update', {value: 'seen'}); } }
     }
     if (dlg.open && dlg.dataset.kind === 'update') u ? openUpdate() : dlg.close();
   },
@@ -138,8 +138,12 @@ const draw = {
       kv('솔 에르다 조각', `${t.frag}개`, t.frag_last == null ? '조각 창을 열면 세요' : `가진 조각 ${t.frag_last}개`) +
       kv('사냥 외', `+${Math.max(0, other).toFixed(2)}%`, '퀘스트 · 보상') + '</div>');
     $('#exp').className = t.pct == null ? 'none' : t.pct < 56 ? 'low' : '';
-    $('#exp i').style.width = `${t.pct || 0}%`;
-    $('#exp div').textContent = t.pct == null ? '게임 화면의 경험치바를 읽으면 여기에 보여요' : `${t.exp.toLocaleString()}  [${t.pct.toFixed(3)}%]`;
+    // 진한 칸 = 오늘 0시에 있던 만큼, 연한 칸 = 오늘 올린 만큼 (오늘 레벨 업을 했으면 지금 레벨은 모두 오늘 것)
+    const from = t.pct == null ? 0 : t.levels ? 0 : Math.max(0, t.pct - t.gained_pct);
+    $('#exp i').style.width = `${from}%`;
+    $('#exp b').style.left = `${from}%`;
+    $('#exp b').style.width = `${(t.pct || 0) - from}%`;
+    $('#exp div').textContent = t.pct == null ? '게임 화면의 경험치바를 읽으면 여기에 보여요' : `${t.exp.toLocaleString()}  [${t.pct.toFixed(3)}%]${t.gained_pct > 0 ? `  ·  오늘 +${t.gained_pct.toFixed(3)}%` : ''}`;
     draw.level(); draw.week();
   },
   week() {

@@ -523,7 +523,10 @@ class Dashboard:
         self.app.open_character()
 
     def do_update(self, m):
-        if m.get("value") == "skip":
+        if m.get("value") == "seen":                     # 안내창을 한 번 띄웠다 → 큰 창을 다시 열 때 또 띄우지 않게
+            if self.app.ui["update"]:
+                self.app.ui["update"]["popup"] = False
+        elif m.get("value") == "skip":
             self.app.skip_update()
         else:
             self.app.start_update()
