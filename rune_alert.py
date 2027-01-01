@@ -66,13 +66,13 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.1.0"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.1.1"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
 DATA_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
 ERROR_LOG = DATA_DIR / "errors.txt"     # 감시 중 난 오류 (창 없이 켜면 오류가 화면에 안 보여서)
-APP_ICON = APP_DIR / "icon.ico"
+APP_ICON = APP_DIR / "logo.ico"
 
 
 def _use_app_icon(win):
@@ -2325,6 +2325,8 @@ class App:
                 pass
         self.dash.push()
 
+    UPDATE_EVERY_MS = 6 * 3600 * 1000      # 켜 둔 채로도 6시간마다 새 버전 확인
+
     def check_update(self, popup=True):
         """새 버전 확인. 앱을 켤 때(popup)는 안내를 띄우고, 켜 둔 사이 확인할 땐 위쪽 버튼만 보여 준다."""
         if not (getattr(sys, "frozen", False) or os.environ.get("RUNE_ALERT_PRETEND_VERSION")):
@@ -2852,7 +2854,7 @@ class App:
         if pystray is None:
             return
         try:
-            img = Image.open(APP_DIR / "icon.ico")
+            img = Image.open(APP_DIR / "logo.ico")
         except Exception:
             img = Image.new("RGB", (64, 64), C["accent"])
         menu = pystray.Menu(
