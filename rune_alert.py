@@ -30,8 +30,9 @@ import winsound
 from pathlib import Path
 
 import customtkinter as ctk
-from share_dialog import ShareDialog, fit, window_thumbnail
-from character_window import CharacterWindow, portrait_summary, fetch_portrait
+from character_window import CharacterWindow, fetch_portrait, refresh_growth
+from dashboard import Dashboard
+from small_window import SmallWindow, view as small_view
 import cv2
 cv2.setNumThreads(1)
 import mss
@@ -64,7 +65,7 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "1.2.10"   # 올릴 때마다 Release 태그와 맞춘다
+APP_VERSION = os.environ.get("RUNE_ALERT_PRETEND_VERSION") or "2.0.0"   # 올릴 때마다 Release 태그와 맞춘다
 UPDATE_API = "https://api.github.com/repos/leesy01/rune-alert-releases/releases/latest"   # 배포 전용 공개 저장소
 APP_DIR = Path(__file__).resolve().parent      # 그림 · 소리 (exe 로 묶으면 그 안의 _internal)
 # 설정 · 사냥 기록은 exe 옆에 둔다 (exe 로 묶었을 때도 지워지지 않게)
@@ -118,6 +119,18 @@ def _apply_taskbar_identity(win):
 
 ctk.CTk._windows_set_titlebar_icon = _use_app_icon
 ctk.CTkToplevel._windows_set_titlebar_icon = _use_app_icon
+
+
+# 화면 배율을 못 읽으면(부팅 직후·모니터 꺼짐) 0 이 나오는데, customtkinter 가 그대로 믿고 창을 1픽셀로 줄인 뒤
+# 오류로 배율 확인까지 멈춰서, 큰 창을 열어도 안 보였다 → 0 이면 직전 배율을 그대로 쓴다.
+_ctk_dpi_scaling = ctk.ScalingTracker.get_window_dpi_scaling.__func__
+
+
+def _safe_dpi_scaling(cls, window):
+    return _ctk_dpi_scaling(cls, window) or cls.window_dpi_scaling_dict.get(window) or 1
+
+
+ctk.ScalingTracker.get_window_dpi_scaling = classmethod(_safe_dpi_scaling)
 
 
 class _PropVariant(ctypes.Structure):
@@ -204,7 +217,8 @@ DEFAULT_CONFIG = {
     "potion_enabled": True,     # (예전 설정, 지금은 potion_settings 사용)
     "potion_settings": {        # 비약별 알림: 켜짐, 몇 초 전에 알릴지, 반복 간격(0 = 안 함)
         # sound: 'voice' = 그 줄 목소리, 아니면 sounds 폴더의 소리 이름 (chime, marimba …)
-        "all": {"enabled": True, "before": 10, "repeat": 0, "sound": "voice"},     # 초록·노랑 비약 + 유니온 버프 함께
+        "potion": {"enabled": True, "before": 10, "repeat": 0, "sound": "voice"},   # 초록·노랑 비약 (같이 먹고 같이 끝난다)
+        "union": {"enabled": True, "before": 10, "repeat": 0, "sound": "voice"},    # 유니온 버프 (노랑·초록)
         "booster": {"enabled": True, "before": 10, "repeat": 0, "sound": "voice"},  # 부스터 (100초 동안 몹이 더 나옴)
         "extra": {"enabled": True, "before": 10, "repeat": 0, "sound": "voice"},    # 야누스 (보라 동그라미 아이콘)
     },
@@ -214,6 +228,8 @@ DEFAULT_CONFIG = {
     "remember_source": False,   # 이 설정 기억하기
     "use_voice": False,
     "voice_text": "룬이 나타났어요",
+    "win_rect": None,           # 큰 창 자리 [x, y, 폭, 높이] (None = 화면에 맞춰 가운데)
+    "win_max": False,           # 큰 창을 최대화해 뒀는지
     "pip_enabled": False,       # 작은 창(PIP)으로 룬까지 남은 시간 · 부스터 보기
     "pip_pos": None,            # PIP 창 위치 [x, y]
     "pip_size": "normal",       # PIP 크기 (PIP_SCALES)
@@ -225,6 +241,8 @@ DEFAULT_CONFIG = {
     "bless_count": None,        # 축복의 룬을 먹은 뒤 푼 일반 룬 수 (None = 아직 모름, 축복의 룬을 먹으면 0부터)
     "bless_at": None,           # 마지막으로 축복의 룬을 먹은 시각
 }
+
+POTION_GROUP = ("potion", "union")      # 보통 같이 먹는 버프 (함께 끝나면 소리는 한 번만)
 
 PIP_SCALES = {"small": 0.8, "normal": 1.0, "large": 1.25, "xlarge": 1.5}   # 설정 → PIP 크기
 PIP_ALPHAS = {"solid": 1.0, "normal": 0.93, "light": 0.8, "lighter": 0.65}   # 설정 → PIP 투명도
@@ -304,7 +322,13 @@ def load_config():
             saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG and _fits(DEFAULT_CONFIG[k], v)})
             ps = {k: dict(v) for k, v in DEFAULT_CONFIG["potion_settings"].items()}
-            for k, v in (saved.get("potion_settings") or {}).items():
+            old = saved.get("potion_settings") or {}
+            if isinstance(old.get("all"), dict):          # 2.0 전: 비약·유니온이 한 줄 → 두 줄 모두 그 설정으로
+                old = {**{k: old["all"] for k in POTION_GROUP}, **old}
+            pair = [old[k] for k in ("green", "yellow") if isinstance(old.get(k), dict)]
+            if pair and "potion" not in old:              # 초록·노랑을 따로 두던 설정 → 켜 둔 쪽 것으로 한 줄
+                old = {**old, "potion": next((v for v in pair if v.get("enabled")), pair[0])}
+            for k, v in old.items():
                 if k in ps and isinstance(v, dict):
                     ps[k].update({kk: vv for kk, vv in v.items() if kk in ps[k] and _fits(ps[k][kk], vv)})
             cfg["potion_settings"] = ps
@@ -1033,14 +1057,6 @@ def level_eta(snap):
     return text
 
 
-def set_w(widget, **kw):
-    """위젯 설정이 지난번과 같으면 건너뛴다 (customtkinter 는 같은 값이어도 매번 다시 그려서 느림)."""
-    if getattr(widget, "_last_kw", None) == kw:
-        return
-    widget.configure(**kw)
-    widget._last_kw = kw
-
-
 def is_bright(img):
     """화면이 까맣지 않은지 (맵 이동 중이면 까맣다). 4픽셀마다 하나만 봐도 충분하다."""
     return img is not None and float(img[::4, ::4].mean()) >= 3
@@ -1090,11 +1106,13 @@ POTIONS = {   # 버프창 아이콘 윗부분(병목)으로 찾는다. 시간이
     "extra": {"name": "야누스", "label": "야누스", "icon": "buff_extra.png", "thr": 0.9, "shape": True},
 }
 BUFF_ROWS = {   # 버프 알림 줄 → (이름, 그 줄이 보는 아이콘 종류)
-    "all": ("비약 · 유니온 버프", ["green", "yellow", "union_y", "union_g"]),
+    "potion": ("비약", ["green", "yellow"]),
+    "union": ("유니온 버프", ["union_y", "union_g"]),
     "booster": ("부스터", []),          # 아이콘이 아니라 화면 가운데 위 '남은시간' 상자를 읽는다
     "extra": ("야누스", ["extra"]),
 }
 RUNE_COOLDOWN = 15 * 60     # 룬을 쓰면 15분 동안은 새 룬이 안 뜬다
+BUFF_HOLD_SECONDS = 5       # 버프 시간을 이만큼 못 읽는 동안은 마지막으로 읽은 시간에서 이어서 센다 (더 길면 정말 10분 이상이거나 끝난 것)
 HUNT_GAP_SECONDS = 60       # 경험치가 이만큼 안에 다시 오르면 그 사이도 사냥한 시간
 POTION_SOUND = APP_DIR / "sounds" / "chime.wav"     # 띠링 띠링
 
@@ -1717,7 +1735,7 @@ def _read_count_scaled(band, spans, s):
 
 
 BUFF_ROW_VOICES = {   # 버프 알림 줄마다의 목소리 (부드러운 목소리, MeloTTS 로 만듦)
-    "all": ("비약이 곧 끝나요!", APP_DIR / "voices" / "buff_potion.wav"),
+    **{k: ("비약이 곧 끝나요!", APP_DIR / "voices" / "buff_potion.wav") for k in POTION_GROUP},
     "booster": ("부스터 다시 쓰세요!", APP_DIR / "voices" / "buff_booster.wav"),
     "extra": ("야누스가 꺼질 것 같아요!", APP_DIR / "voices" / "buff_janus.wav"),
 }
@@ -1742,6 +1760,21 @@ def alert_potion(kind=None, sound=None):
 
 # ---------------------------------------------------------------- 화면 받아오기
 
+class Ringer:
+    """버프 알림 소리. 비약·유니온은 한꺼번에 먹어서 같이 끝나기 쉽다 → 같은 소리는 5초 안에 한 번만."""
+
+    def __init__(self):
+        self.last = {}          # {소리: (울린 줄, 시각)}
+
+    def ring(self, kind, sound, now):
+        if kind in POTION_GROUP:
+            who, at = self.last.get(sound, (kind, 0))
+            if who != kind and now - at < 5:
+                return
+            self.last[sound] = (kind, now)
+        alert_potion(kind, sound)
+
+
 class BuffEnds:
     """버프마다 끝날 시각을 기억해 둔다. 알림 시점에 아이콘이 가려져(맵 이동, 창·메시지에 덮임) 남은 시간을
     못 읽어도 제때 알리려고 — 전에는 그 몇 초를 못 읽으면 알림 없이 지나갔다."""
@@ -1757,6 +1790,11 @@ class BuffEnds:
         """이 버프는 알렸다 (같은 끝을 또 알리지 않게)."""
         if kind in self.ends:
             self.told[kind] = self.ends[kind][0]
+
+    def left(self, kinds, now):
+        """마지막으로 읽은 값에서 이어 센 남은 초 (가장 먼저 끝나는 것). 아는 것이 없으면 None."""
+        secs = [self.ends[k][0] - now for k in kinds if k in self.ends and self.ends[k][0] > now]
+        return math.ceil(min(secs)) if secs else None
 
     def missed(self, kinds, visible, before, now, max_age):
         """지금 안 보이는데 알림 시점이 된 버프의 끝날 시각. 없으면 None.
@@ -1995,618 +2033,258 @@ C = {                       # 어두운 테마 · 룬의 파란색을 강조색�
     "preview": "#0B0D10",
 }
 FONT = "맑은 고딕"
-REPEAT_OPTIONS = {"한 번만": 0, "15초": 15, "30초": 30, "60초": 60}
-
-EXP_OPTIONS = {"15초": 15, "30초": 30}
-
-STATES = {
-    "idle":   ("쉬는 중", C["gray"], C["card"]),
-    "off":    ("룬 알림 꺼짐", C["gray"], C["card"]),
-    "search": ("미니맵 찾는 중", "#F5B14C", C["card"]),
-    "watch":  ("감시 중 · 룬 없음", C["mint"], C["card"]),
-    "rune":   ("룬이 나타났어요!", C["rune"], C["rune_soft"]),
-}
-POTION_COLORS = {"idle": C["gray"], "off": C["gray"], "search": "#F5B14C", "ok": C["mint"], "soon": "#FF6B6B"}
-EXP_COLORS = {"idle": C["gray"], "off": C["gray"], "search": "#F5B14C",
-              "wait": "#F5B14C", "ok": C["mint"], "stopped": "#FF6B6B"}
 
 
-class PipWindow:
-    """게임 위에 떠 있는 작은 창: 룬이 뜰 때까지 남은 시간 + 부스터 남은 시간.
-    부스터가 알림 시점(기본 10초) 아래로 내려가면 빨갛게 깜빡인다. 끌어서 옮기고, 두 번 누르면 큰 창."""
-
-    W = 250
-
-    def __init__(self, app):
-        self.app = app
-        k = self.k = PIP_SCALES.get(app.cfg.get("pip_size"), 1.0)     # 설정의 PIP 크기
-        S = lambda v: max(1, round(v * k))
-        W = S(self.W)
-        self.data = None
-        self.flash = False
-        self.drag = None
-        f = lambda size, bold=False: ctk.CTkFont(FONT, S(size), "bold" if bold else "normal")
-        win = self.win = ctk.CTkToplevel(app.root, fg_color=C["bg"])
-        win.withdraw()
-        win.title("룬 알리미")              # 작업 표시줄 미리보기에 "CTkToplevel" 대신
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.attributes("-alpha", PIP_ALPHAS.get(app.cfg.get("pip_alpha"), 0.93))
-        self.box = ctk.CTkFrame(win, fg_color=C["card"], corner_radius=0, border_width=2,
-                                border_color=C["line"], width=W)
-        self.box.pack(fill="both", expand=True)
-
-        top = ctk.CTkFrame(self.box, fg_color="transparent")
-        top.pack(fill="x", padx=S(12), pady=(S(8), 0))
-        self.rune_icon = None
-        try:
-            pil = Image.open(ASSETS / "icon_rune.png").convert("RGBA")
-            self.rune_icon = ctk.CTkImage(light_image=pil, size=(S(18), S(18)))
-        except Exception:
-            pass
-        ctk.CTkLabel(top, text=" 룬", image=self.rune_icon, compound="left", font=f(12, True),
-                     text_color=C["sub"]).pack(side="left")
-        close = ctk.CTkButton(top, text="×", width=S(22), height=S(22), corner_radius=S(11), font=f(14, True),
-                              fg_color="transparent", hover_color=C["accent_soft"], text_color=C["sub"],
-                              command=lambda: app.toggle_pip(False))
-        close.pack(side="right")
-        # 감시 켜기/끄기: 감시 중이면 ■ (누르면 멈춤), 멈춰 있으면 ▶ (누르면 시작)
-        self.watch_btn = watch = ctk.CTkButton(top, text="", width=S(22), height=S(22), corner_radius=S(11), font=f(10, True),
-                                               command=app.toggle)
-        watch.pack(side="right", padx=(0, S(4)))
-        self.refresh_watch_btn()
-        used = ctk.CTkButton(top, text="룬 씀", width=S(44), height=S(20), corner_radius=S(10), font=f(10, True),
-                             fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                             command=app.mark_rune_used)       # 자동으로 못 잡았을 때 눌러서 15분 세기
-        used.pack(side="right", padx=(0, S(4)))
-        self.rune_sub = ctk.CTkLabel(top, text="", font=f(10), text_color=C["sub"])
-        self.rune_sub.pack(side="right", padx=(0, S(4)))
-        self.rune_big = ctk.CTkLabel(self.box, text="--", font=f(28, True), text_color=C["text"], height=S(38))
-        self.rune_big.pack(anchor="w", padx=S(14))
-        self.rune_bar = ctk.CTkProgressBar(self.box, width=W - S(28), height=S(6), corner_radius=S(3),
-                                           fg_color=C["field"], progress_color=C["rune"])
-        self.rune_bar.set(0)
-        self.rune_bar.pack(padx=S(14), pady=(0, S(8)))
-
-        self.boost_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
-        self.boost_box.pack(fill="x", padx=S(10), pady=(0, S(10)))
-        try:
-            pil = Image.open(ASSETS / "icon_booster.png").convert("RGBA")
-            bimg = ctk.CTkImage(light_image=pil, size=(S(22), S(22)))
-        except Exception:
-            bimg = None
-        self.boost_name = ctk.CTkLabel(self.boost_box, text=" 부스터", image=bimg, compound="left",
-                                       font=f(12, True), text_color=C["text"])
-        self.boost_name.pack(side="left", padx=(S(8), 0), pady=S(6))
-        self.boost_val = ctk.CTkLabel(self.boost_box, text="--", font=f(15, True), text_color=C["sub"])
-        self.boost_val.pack(side="right", padx=S(10))
-
-        # 비약 · 유니온 버프 / 야누스: 알림을 켠 줄만 보인다 (부스터처럼 남은 시간, 알림 시점이면 빨갛게)
-        self.buff_rows = {}
-        for kind, icon_name, name in (("all", "bottle_yellow.png", " 비약·유니온"), ("extra", "buff_extra.png", " 야누스")):
-            box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
-            try:
-                pil = Image.open(ASSETS / icon_name).convert("RGBA")
-                img = ctk.CTkImage(light_image=pil, size=(S(22), S(22)))
-            except Exception:
-                img = None
-            ctk.CTkLabel(box, text=name, image=img, compound="left", font=f(12, True),
-                         text_color=C["text"]).pack(side="left", padx=(S(8), 0), pady=S(6))
-            val = ctk.CTkLabel(box, text="--", font=f(15, True), text_color=C["sub"])
-            val.pack(side="right", padx=S(10))
-            self.buff_rows[kind] = {"box": box, "val": val, "shown": False}
-
-        # 오늘 얻은 조각 (설정에서 끌 수 있음)
-        self.frag_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
-        self.frag_shown = False
-        ctk.CTkLabel(self.frag_box, text="◆", font=f(15, True), text_color="#B9A2FF", width=S(22)).pack(
-            side="left", padx=(S(8), 0), pady=S(6))
-        ctk.CTkLabel(self.frag_box, text=" 조각", font=f(12, True), text_color=C["text"]).pack(side="left")
-        self.frag_val = ctk.CTkLabel(self.frag_box, text="--", font=f(15, True), text_color=C["sub"])
-        self.frag_val.pack(side="right", padx=S(10))
-
-        # 축복의 룬: 일반 룬을 몇 번 더 풀어야 하는지 (오른쪽 클릭으로 직접 맞추기)
-        self.boost_box.pack_configure(pady=(0, S(6)))
-        self.bless_box = ctk.CTkFrame(self.box, fg_color=C["field"], corner_radius=S(10))
-        self.bless_box.pack(fill="x", padx=S(10), pady=(0, S(10)))
-        try:
-            pil = Image.open(ASSETS / "icon_bless.png").convert("RGBA")
-            limg = ctk.CTkImage(light_image=pil, size=(S(22), S(22)))
-        except Exception:
-            limg = None
-        ctk.CTkLabel(self.bless_box, text=" 축복의 룬", image=limg, compound="left",
-                     font=f(12, True), text_color=C["text"]).pack(side="left", padx=(S(8), 0), pady=S(6))
-        self.bless_val = ctk.CTkLabel(self.bless_box, text="--", font=f(15, True), text_color=C["sub"])
-        self.bless_val.pack(side="right", padx=S(10))
-        for wdg in self.all_widgets(self.bless_box):
-            wdg.bind("<Button-3>", lambda e: app.set_bless_count(), add="+")
-        self.S = S
-        self.show_buff_rows()
-
-        for wdg in self.all_widgets(win):
-            if wdg not in (close, used, watch) and wdg.master not in (close, used, watch):
-                wdg.bind("<ButtonPress-1>", self.on_press, add="+")
-                wdg.bind("<B1-Motion>", self.on_drag, add="+")
-                wdg.bind("<ButtonRelease-1>", self.on_release, add="+")
-                wdg.bind("<Double-Button-1>", lambda e: app.show_window(), add="+")
-
-        pos = app.cfg.get("pip_pos")
-        x, y = (int(pos[0]), int(pos[1])) if pos else (40, 160)
-        if not self.on_some_monitor(x, y):     # 지난 위치의 모니터가 빠졌으면 주 모니터 안으로
-            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-            x, y = max(0, min(x, sw - 120)), max(0, min(y, sh - 80))
-        tk.Toplevel.wm_geometry(win, f"+{x}+{y}")        # 실제 화면 좌표 그대로 (배율 적용 안 함)
-        win.deiconify()
-        win.after(150, self.exclude_from_capture)
-        self.update(None)
-        self.tick()
-
-    def refresh_watch_btn(self):
-        if self.app.running:
-            self.watch_btn.configure(text="■", fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"],
-                                     text_color=C["accent_text"])
-        else:
-            self.watch_btn.configure(text="▶", fg_color=C["accent"], hover_color=C["accent_hover"],
-                                     text_color="#FFFFFF")
-
-    @staticmethod
-    def on_some_monitor(x, y):
-        """창 왼쪽 위 (x, y) 에서 창이 충분히 보이는 모니터가 있는지 (두 번째 모니터 포함)."""
-        try:
-            with mss.MSS() as sct:
-                return any(m["left"] <= x <= m["left"] + m["width"] - 120
-                           and m["top"] <= y <= m["top"] + m["height"] - 80 for m in sct.monitors[1:])
-        except Exception:
-            return False
-
-    @staticmethod
-    def all_widgets(w):
-        out = [w]
-        for c in w.winfo_children():
-            out += PipWindow.all_widgets(c)
-        return out
-
-    def exclude_from_capture(self):
-        """호환 공유(화면 그대로 캡처)일 때 이 창이 미니맵·버프창을 가려도 감지에 안 섞이게."""
-        try:
-            hwnd = user32.GetAncestor(self.win.winfo_id(), 2)     # GA_ROOT
-            user32.SetWindowDisplayAffinity(hwnd, 0x11)            # WDA_EXCLUDEFROMCAPTURE
-        except Exception:
-            pass
-
-    def on_press(self, e):
-        self.drag = (e.x_root - self.win.winfo_x(), e.y_root - self.win.winfo_y())
-
-    def on_drag(self, e):
-        if self.drag:
-            tk.Toplevel.wm_geometry(self.win, f"+{e.x_root - self.drag[0]}+{e.y_root - self.drag[1]}")
-
-    def on_release(self, e):
-        if self.drag:
-            self.drag = None
-            self.app.cfg["pip_pos"] = [self.win.winfo_x(), self.win.winfo_y()]
-            save_config(self.app.cfg)
-
-    def destroy(self):
-        try:
-            self.win.destroy()
-        except Exception:
-            pass
-
-    def tick(self):
-        """깜빡임 + 항상 위 유지."""
-        try:
-            if not self.win.winfo_exists():
-                return
-        except Exception:
-            return
-        self.flash = not self.flash
-        self.render()
-        self.win.attributes("-topmost", True)
-        self.win.after(350, self.tick)
-
-    def update(self, data):
-        self.data = data
-        self.render()
-
-    def render(self):
-        d = self.data
-        border = C["line"]
-        bar, bar_color = 0.0, C["rune"]
-        # --- 룬
-        if d is None:
-            big, sub, color = "--", "감시 꺼짐", C["gray"]
-        elif d["rune"] == "off":
-            big, sub, color = "꺼짐", "룬 알림이 꺼져 있어요", C["gray"]
-        elif d["rune_on"]:
-            big, sub, color = "룬 떴어요!", "얼른 풀러 가요", C["rune"]
-            border = C["rune"] if self.flash else C["line"]
-            bar = 1.0
-        elif d["cd_on"] and d["cd_left"] is not None:
-            left = int(d["cd_left"])
-            big = f"{left // 60}:{left % 60:02d}" if left > 0 else "곧 떠요"
-            sub, color = "룬 뜰 때까지", C["text"]
-            bar, bar_color = 1 - left / max(1, d["cd_total"]), C["accent"]
-        elif d["cd_on"]:
-            big, sub, color = "쿨타임 중", "다음 룬부터 시간을 셀게요", C["text"]
-            bar_color = C["accent"]
-        elif d["rune"] == "search":
-            big, sub, color = "--", "미니맵 찾는 중", "#F5B14C"
-        else:
-            big, sub, color = "곧 떠요", "룬 기다리는 중", C["mint"]
-            bar, bar_color = 1.0, C["mint"]
-        # --- 축복의 룬: 몇 번 남았는지
-        n = self.app.cfg.get("bless_count")
-        p = bless_chance(n)
-        if p is None:
-            btext, bcolor = "모름", C["gray"]          # 오른쪽 클릭해서 입력, 또는 축복의 룬을 먹으면 0부터
-        elif p == 0:
-            btext, bcolor = f"{4 - n}번 남음", C["text"]
-        elif p < 100:
-            btext, bcolor = f"확률 {p}%", "#B9A2FF"
-        else:
-            btext, bcolor = "다음 룬!", "#B9A2FF"
-        set_w(self.bless_val, text=btext, text_color=bcolor)
-        set_w(self.rune_big, text=big, text_color=color)
-        set_w(self.rune_sub, text=sub)
-        set_w(self.rune_bar, progress_color=bar_color)
-        if getattr(self, "_bar", None) != bar:
-            self._bar = bar
-            self.rune_bar.set(bar)
-        # --- 부스터
-        b = d.get("booster") if d else None
-        warn = False
-        if b is None:
-            val, vcolor = "--", C["sub"]
-        elif b["status"] == "off":
-            val, vcolor = "알림 꺼짐", C["gray"]
-        elif not b["active"] or b["secs"] is None:
-            val, vcolor = "안 쓰는 중", C["sub"]
-        elif b["secs"] <= d["booster_before"]:
-            warn = True
-            val, vcolor = f"다시 쓰세요! {b['secs']}초", "#FFFFFF"
-        else:
-            val, vcolor = f"{b['secs']}초", C["mint"]
-        if warn:
-            hot = "#E2525C" if self.flash else "#7A1F28"
-            set_w(self.boost_box, fg_color=hot)
-            border = "#E2525C"
-        else:
-            set_w(self.boost_box, fg_color=C["field"])
-        set_w(self.boost_val, text=val, text_color=vcolor)
-        # --- 비약 · 유니온 버프 / 야누스
-        self.show_buff_rows()
-        for kind, row in self.buff_rows.items():
-            if not row["shown"]:
-                continue
-            b = d["buffs"].get(kind) if d and d.get("buffs") else None
-            before = self.app.cfg["potion_settings"][kind]["before"]
-            hot = False
-            if b is None:
-                val, vcolor = "--", C["sub"]
-            elif not b["active"]:
-                val, vcolor = "안 쓰는 중", C["sub"]
-            elif b["secs"] is None:
-                val, vcolor = "10분 이상", C["mint"]
-            elif b["secs"] <= before:
-                hot = True
-                val, vcolor = f"다시 쓰세요! {b['secs']}초", "#FFFFFF"
-            else:
-                val, vcolor = fmt_secs(b["secs"]), C["mint"]
-            if hot:
-                set_w(row["box"], fg_color="#E2525C" if self.flash else "#7A1F28")
-                border = "#E2525C"
-            else:
-                set_w(row["box"], fg_color=C["field"])
-            set_w(row["val"], text=val, text_color=vcolor)
-        # --- 조각
-        n = d.get("frag") if d else None
-        set_w(self.frag_val, text="--" if n is None else f"{n}개", text_color=C["sub"] if n is None else "#B9A2FF")
-        set_w(self.box, border_color=border)
-
-    def show_buff_rows(self):
-        """알림을 켠 비약 줄과 조각 줄만 PIP 에 보이게 (설정에서 켜고 끄면 바로 따라감)."""
-        S = self.S
-
-        def show(box, on, before):
-            if on:
-                box.pack(fill="x", padx=S(10), pady=(0, S(6)), before=before)
-            else:
-                box.pack_forget()
-        on = bool(self.app.cfg.get("pip_frag", True))
-        if on != self.frag_shown:
-            self.frag_shown = on
-            show(self.frag_box, on, self.bless_box)
-        for kind, row in self.buff_rows.items():
-            on = bool(self.app.cfg["potion_settings"][kind]["enabled"])
-            if on != row["shown"]:
-                row["shown"] = on
-                show(row["box"], on, self.frag_box if self.frag_shown else self.bless_box)
+def on_some_monitor(x, y):
+    """창 왼쪽 위 (x, y) 에서 창이 충분히 보이는 모니터가 있는지 (두 번째 모니터 포함)."""
+    try:
+        with mss.MSS() as sct:
+            return any(m["left"] <= x <= m["left"] + m["width"] - 120
+                       and m["top"] <= y <= m["top"] + m["height"] - 80 for m in sct.monitors[1:])
+    except Exception:
+        return False
 
 
 class App:
-    PREVIEW_W, PREVIEW_H = 330, 90
+    """감시(watch_loop)와 알림. 큰 창은 dashboard.py 의 웹 화면이고, 여기서는 보여 줄 값만 self.ui 에 적어 둔다.
+    tkinter 의 root 는 보이지 않는 채로 PIP·내 캐릭터 창과 시계(after)만 맡는다."""
 
     def __init__(self):
         self.cfg = load_config()
         self.running = False
         self.sources = []
-        self.labels = []
         self.target = None
         self.waiting_for_maple = False
-        self.state = None
         self.stats = HuntStats()
         self.exp_idle_now = None
+        # 큰 창에 보여 줄 지금 상태 (감시가 0.5초마다 바꾼다)
+        self.ui = {"state": "idle", "detail": "", "exp": ("idle", ""), "potion": {}, "map": None, "blobs": [],
+                   "map_note": "", "rune_since": None, "update": None}
+        VOLUME["value"] = int(self.cfg.get("volume", 80))
 
         ctk.set_appearance_mode("dark")
         self.root = ctk.CTk(fg_color=C["bg"])
+        self.root.withdraw()
         self.root.title("룬 알리미")
-        self.root.resizable(False, False)
-
-        f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
-
-        # --- 머리말
-        head = ctk.CTkFrame(self.root, fg_color="transparent")
-        head.pack(fill="x", padx=20, pady=(16, 6))
-        body = ctk.CTkFrame(self.root, fg_color="transparent")
-        body.pack(fill="both", padx=12, pady=(0, 10))
-        # 위: 감시할 화면 · 상태 | 오늘 사냥 기록 위, 최근 7일 아래 (두 칸 폭), 아래: 알림 (전체 폭)
-        for col in range(3):
-            body.grid_columnconfigure(col, minsize=392)
-        self.left = ctk.CTkFrame(body, fg_color="transparent", width=392)
-        self.left.grid(row=0, column=0, sticky="new")
-        self.mid = ctk.CTkFrame(body, fg_color="transparent", width=784)
-        self.mid.grid(row=0, column=1, columnspan=2, sticky="new")
-        self.right = self.mid
-        try:
-            logo = Image.open(ASSETS / "icon_rune.png").convert("RGBA")
-            ctk.CTkLabel(head, text="", image=ctk.CTkImage(light_image=logo.resize((128, 128), Image.NEAREST), dark_image=logo.resize((128, 128), Image.NEAREST), size=(44, 44))
-                         ).pack(side="left")
-        except Exception:
-            pass
-        titles = ctk.CTkFrame(head, fg_color="transparent")
-        titles.pack(side="left", padx=12)
-        trow = ctk.CTkFrame(titles, fg_color="transparent")
-        trow.pack(anchor="w")
-        ctk.CTkLabel(trow, text="룬 알리미", font=f(22, True), text_color=C["text"]).pack(side="left")
-        ctk.CTkLabel(trow, text=f"v{APP_VERSION}", font=f(11), text_color=C["sub"]).pack(side="left", padx=(8, 0), pady=(6, 0))
-        ctk.CTkLabel(titles, text="룬이 뜨거나 사냥이 멈추면 알려줄게요", font=f(12),
-                     text_color=C["sub"]).pack(anchor="w")
-
-        # 소리 크기 (모든 알림)
-        VOLUME["value"] = int(self.cfg.get("volume", 80))
-        vol = ctk.CTkFrame(head, fg_color=C["card"], corner_radius=16, border_width=1, border_color=C["line"])
-        vol.pack(side="right")
-        self.vol_icon = ctk.CTkLabel(vol, text="🔊", font=f(14), width=24)
-        self.vol_icon.pack(side="left", padx=(12, 2), pady=8)
-        ctk.CTkLabel(vol, text="소리", font=f(12, True), text_color=C["text"]).pack(side="left", padx=(0, 8))
-        self.vol_slider = ctk.CTkSlider(vol, from_=0, to=100, number_of_steps=20, width=170,
-                                        progress_color=C["accent"], button_color=C["accent"],
-                                        button_hover_color=C["accent_hover"], fg_color=C["field"],
-                                        command=self.on_volume)
-        self.vol_slider.set(VOLUME["value"])
-        self.vol_slider.pack(side="left")
-        self.vol_label = ctk.CTkLabel(vol, text="", font=f(12, True), text_color=C["accent_text"], width=44)
-        self.vol_label.pack(side="left", padx=(6, 12))
-        self.vol_slider.bind("<ButtonRelease-1>", lambda e: alert_potion())   # 놓으면 미리 듣기
-        self.on_volume(VOLUME["value"], save=False)
+        # customtkinter 는 창을 처음 보일 때 제목 표시줄을 만지며 저절로 다시 띄울 수 있다 → 항상 숨긴다
+        self.root.after(50, self.root.withdraw)
         self.pip = None
-        self.pip_btn = ctk.CTkButton(head, text="PIP 창", width=72, height=34, corner_radius=17, font=f(12, True),
-                                     command=self.toggle_pip)
-        self.pip_btn.pack(side="right", padx=(0, 8))
-        self.refresh_pip_btn()
-        self.settings_win, self.settings_ui = None, {}
         self.char_win = None
-        ctk.CTkButton(head, text="⚙ 설정", width=72, height=34, corner_radius=17, font=f(12, True),
-                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                      command=self.open_settings).pack(side="right", padx=(0, 8))
-        ctk.CTkButton(head, text="내 캐릭터", width=84, height=34, corner_radius=17, font=f(12, True),
-                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                      command=self.open_character).pack(side="right", padx=(0, 8))
-        # 켜 둔 사이 새 버전이 나오면 게임 중에 창을 띄우지 않고 이 버튼만 보여 준다
-        self.update_info, self.update_win = None, None
-        self.update_btn = ctk.CTkButton(head, text="", width=110, height=34, corner_radius=17, font=f(12, True),
-                                        fg_color=C["accent"], hover_color=C["accent_hover"],
-                                        command=lambda: self.update_info and self.show_update(self.update_info))
-        if get_startup():
-            set_startup(True)          # 폴더를 옮겼어도 지금 위치로 다시 적어 둔다
-
-        # --- 감시할 화면
-        card = self.card(self.left)
-        row = ctk.CTkFrame(card, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=(12, 4))
-        ctk.CTkLabel(row, text="감시할 화면", font=f(12, True), text_color=C["text"]).pack(side="left")
-        self.mode_chip = ctk.CTkLabel(row, text="", font=f(10, True), text_color=C["accent_text"],
-                                      fg_color=C["accent_soft"], corner_radius=8, height=20)
-        self.mode_chip.pack(side="right")
-        srow = ctk.CTkFrame(card, fg_color=C["field"], corner_radius=12)
-        srow.pack(fill="x", padx=14, pady=(4, 14))
-        self.source_thumb = ctk.CTkLabel(srow, text="", width=80, height=45)
-        self.source_thumb.pack(side="left", padx=8, pady=8)
-        names = ctk.CTkFrame(srow, fg_color="transparent")
-        names.pack(side="left", fill="x", expand=True)
-        self.source_name = ctk.CTkLabel(names, text="", font=f(13, True), text_color=C["text"], anchor="w")
-        self.source_name.pack(anchor="w")
-        self.source_sub = ctk.CTkLabel(names, text="", font=f(10), text_color=C["sub"], anchor="w")
-        self.source_sub.pack(anchor="w")
-        ctk.CTkButton(srow, text="변경", width=56, height=30, corner_radius=15, font=f(12, True),
-                      fg_color=C["accent"], hover_color=C["accent_hover"],
-                      command=self.open_share).pack(side="right", padx=10)
-
-        # --- 상태 + 미니맵 미리보기
-        self.status_card = self.card(self.left)
-        srow = ctk.CTkFrame(self.status_card, fg_color="transparent")
-        srow.pack(fill="x", padx=14, pady=(12, 2))
-        self.dot = ctk.CTkLabel(srow, text="●", font=f(16), text_color=C["gray"])
-        self.dot.pack(side="left")
-        self.state_label = ctk.CTkLabel(srow, text="", font=f(15, True), text_color=C["text"])
-        self.state_label.pack(side="left", padx=6)
-        self.detail = ctk.CTkLabel(self.status_card, text="", font=f(11), text_color=C["sub"],
-                                   anchor="w", justify="left", wraplength=320)
-        self.detail.pack(fill="x", padx=16)
-        self.preview_box = ctk.CTkFrame(self.status_card, fg_color=C["preview"], corner_radius=12,
-                                        width=self.PREVIEW_W + 10, height=self.PREVIEW_H + 10)
-        self.preview_box.pack(padx=14, pady=(6, 8))
-        self.preview_box.pack_propagate(False)
-        self.preview = ctk.CTkLabel(self.preview_box, text="감시를 시작하면 미니맵이 여기 보여요",
-                                    font=f(11), text_color=C["sub"])
-        self.preview.pack(expand=True)
-        erow = ctk.CTkFrame(self.status_card, fg_color="transparent")
-        erow.pack(fill="x", padx=14, pady=(0, 12))
-        self.exp_dot = ctk.CTkLabel(erow, text="●", font=f(13), text_color=C["gray"])
-        self.exp_dot.pack(side="left")
-        ctk.CTkLabel(erow, text="사냥", font=f(12, True), text_color=C["text"]).pack(side="left", padx=(6, 8))
-        self.exp_label = ctk.CTkLabel(erow, text="", font=f(11), text_color=C["sub"], anchor="w")
-        self.exp_label.pack(side="left", fill="x")
-
-        # --- 사냥 기록
-        card = self.card(self.mid)
-        # 왼쪽: 고른 캐릭터 큰 사진 (누르면 내 캐릭터 창)
-        pf = ctk.CTkFrame(card, fg_color=C["field"], corner_radius=12, width=132, height=138)
-        pf.pack(side="left", fill="y", padx=(10, 0), pady=10)
-        pf.pack_propagate(False)
-        self.portrait_img = ctk.CTkLabel(pf, text="", width=86, height=86)
-        self.portrait_img.pack(pady=(6, 0))
-        self.portrait_name = ctk.CTkLabel(pf, text="내 캐릭터", font=f(12, True), text_color=C["text"], height=18)
-        self.portrait_name.pack()
-        self.portrait_level = ctk.CTkLabel(pf, text="눌러서 연결", font=f(10), text_color=C["sub"], height=16)
-        self.portrait_level.pack(pady=(0, 6))
-        for w in (pf, self.portrait_img, self.portrait_name, self.portrait_level):
-            w.bind("<Button-1>", lambda e: self.open_character())
-            w.configure(cursor="hand2")
-        self.portrait_ctk = None
-        rbox = ctk.CTkFrame(card, fg_color="transparent")
-        rbox.pack(side="left", fill="both", expand=True, padx=(0, 6), pady=4)   # 카드 둥근 모서리를 덮지 않게
-        card = rbox
-        hrow = ctk.CTkFrame(card, fg_color="transparent")
-        hrow.pack(fill="x", padx=14, pady=(10, 2))
-        self.record_title = ctk.CTkLabel(hrow, text="오늘 사냥 기록", font=f(12, True), text_color=C["text"])
-        self.record_title.pack(side="left")
-        self.level_label = ctk.CTkLabel(hrow, text="", font=f(11), text_color=C["sub"])
-        self.level_label.pack(side="left", padx=8)
-        ctk.CTkButton(hrow, text="초기화", width=56, height=22, corner_radius=11, font=f(10),
-                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                      command=self.reset_stats).pack(side="right")
-        grid = ctk.CTkFrame(card, fg_color="transparent")
-        grid.pack(fill="x", padx=14, pady=(2, 10))
-        grid.grid_columnconfigure((0, 1, 2), weight=1, uniform="c")
-        self.stat_values = {}
-        self.update_portrait()
-        for i, (key, name) in enumerate([("gain", "얻은 경험치"), ("time", "사냥 시간"),
-                                         ("frag", "솔 에르다 조각")]):
-            cell = ctk.CTkFrame(grid, fg_color=C["field"], corner_radius=10)
-            cell.grid(row=0, column=i, sticky="ew", padx=4, pady=4)
-            ctk.CTkLabel(cell, text=name, font=f(11), text_color=C["sub"]).pack(anchor="w", padx=12, pady=(10, 0))
-            val = ctk.CTkLabel(cell, text="-", font=f(22, True), text_color=C["text"], height=32)
-            val.pack(anchor="w", padx=12, pady=(2, 0))
-            sub = ctk.CTkLabel(cell, text=" ", font=f(11), text_color=C["sub"], height=16)
-            sub.pack(anchor="w", padx=12, pady=(0, 12))
-            self.stat_values[key] = (val, sub)
-
-        # --- 최근 7일 (표만)
-        card = self.card(self.right)
-        wrow = ctk.CTkFrame(card, fg_color="transparent")
-        wrow.pack(fill="x", padx=14, pady=(10, 4))
-        ctk.CTkLabel(wrow, text="최근 7일", font=f(12, True), text_color=C["text"]).pack(side="left")
-        self.week_label = ctk.CTkLabel(wrow, text="", font=f(11), text_color=C["sub"])   # 7일 사냥 효율
-        self.week_label.pack(side="left", padx=8)
-        tbl = ctk.CTkFrame(card, fg_color="transparent")
-        tbl.pack(fill="x", padx=14, pady=(0, 10))
-        for col, w in enumerate((190, 200, 190, 150)):
-            tbl.grid_columnconfigure(col, minsize=w)
-        for col, name in enumerate(("날짜", "사냥 시간", "경험치", "조각")):
-            ctk.CTkLabel(tbl, text=name, font=f(11), text_color=C["sub"], height=20).grid(row=0, column=col, sticky="w")
-        self.hist_rows = []
-        for r_ in range(7):
-            cells = [ctk.CTkLabel(tbl, text="", font=f(12, r_ == 0), text_color=C["text"], height=24, anchor="w")
-                     for _ in range(4)]
-            for col, c in enumerate(cells):
-                c.grid(row=r_ + 1, column=col, sticky="w")
-            self.hist_rows.append(cells)
-        self.hist_shown = 0.0
-        ctk.CTkButton(card, text="📅 달력으로 보기", height=28, corner_radius=14, font=f(11, True),
-                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                      command=self.open_calendar).pack(fill="x", padx=14, pady=(4, 12))
-
-        # --- 시작 버튼
-        self.toggle_btn = ctk.CTkButton(self.left, text="감시 시작", height=48, corner_radius=24,
-                                        font=f(16, True), fg_color=C["accent"],
-                                        hover_color=C["accent_hover"], command=self.toggle)
-        self.toggle_btn.pack(fill="x", padx=8, pady=(6, 6))
-
-        self.sound_items = list_sounds()
-
-        # --- 아래쪽 작은 메뉴
-        foot = ctk.CTkFrame(self.left, fg_color="transparent")
-        foot.pack(fill="x", padx=8, pady=(2, 0))
-        small = dict(height=22, fg_color="transparent", hover_color=C["accent_soft"],
-                     text_color=C["sub"], font=f(11), corner_radius=8)
-        ctk.CTkButton(foot, text="미니맵 직접 지정", width=110, command=self.pick_manual,
-                      **small).pack(side="left")
-        ctk.CTkButton(foot, text="자동 인식으로 되돌리기", width=140, command=self.clear_manual,
-                      **small).pack(side="right")
-
-        # --- 버프 알림 (창 아래, 전체 폭)
-        bottom = ctk.CTkFrame(self.root, fg_color="transparent")
-        bottom.pack(fill="x", padx=12, pady=(0, 12))
-        bcard = self.card(bottom)
-        bh = ctk.CTkFrame(bcard, fg_color="transparent")
-        bh.pack(fill="x", padx=16, pady=(12, 4))
-        ctk.CTkLabel(bh, text="알림", font=f(16, True), text_color=C["text"]).pack(side="left")
-        ctk.CTkLabel(bh, text="룬 · 사냥 · 비약 · 유니온 · 부스터 · 야누스를 지켜보고 알려줘요", font=f(12),
-                     text_color=C["sub"]).pack(side="left", padx=10)
-        th = ctk.CTkFrame(bcard, fg_color="transparent")           # 표 제목 (한 번만)
-        th.pack(fill="x", padx=12, pady=(6, 0))
-        for col, (w, text) in enumerate(zip(self.ROW_COLS, ("", "", "알림 시점", "알림까지", "반복", "상태", ""))):
-            th.grid_columnconfigure(col, minsize=w)
-            ctk.CTkLabel(th, text=text, font=f(11), text_color=C["sub"], height=18).grid(
-                row=0, column=col, sticky="w", padx=(8 if col in (2, 4) else 0, 0))   # 2 · 4 칸 값은 버튼이라 글자가 안쪽에
-        line = lambda: ctk.CTkFrame(bcard, fg_color=C["line"], height=1).pack(fill="x", padx=14)
-        line()
-        rune_row = self.build_row(bcard, f, "룬", self.cfg["rune_enabled"],
-                                  lambda: self.toggle_main("rune"), self.edit_rune, badge="icon_rune.png")
-        line()
-        self.main_rows = {
-            "rune": rune_row,
-            "exp": self.build_row(bcard, f, "사냥 확인", self.cfg["exp_enabled"],
-                                  lambda: self.toggle_main("exp"), self.edit_exp, badge=("EXP", "#E0A100")),
-        }
-        self.potion_rows = {}
-        for row_kind in BUFF_ROWS:
-            ctk.CTkFrame(bcard, fg_color=C["line"], height=1).pack(fill="x", padx=14)
-            self.potion_rows[row_kind] = self.build_row(
-                bcard, f, BUFF_ROWS[row_kind][0], self.cfg["potion_settings"][row_kind]["enabled"],
-                lambda k=row_kind: self.toggle_potion(k), lambda k=row_kind: self.edit_potion(k),
-                badge="icon_booster.png" if row_kind == "booster" else None)
-        self.refresh_main_rows()
-        ctk.CTkFrame(bcard, fg_color="transparent", height=6).pack()
-        self.reset_potion_rows()
-
-        self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.tray = None
         self.tray_hint_shown = False
+        self.dash = Dashboard(self)
+        if get_startup():
+            set_startup(True)          # 폴더를 옮겼어도 지금 위치로 다시 적어 둔다
         self.start_tray()
-        _use_app_icon(self.root)                # 아이콘 + 작업 표시줄 이름 (보일 때마다 확인)
-        self.set_state("idle", "‘감시 시작’을 누르면 미니맵을 찾아 지켜볼게요.")
-        self.set_exp("idle", "감시를 시작하면 경험치가 오르는지 볼게요")
-        self.fit_on_screen()
         self.root.after(3000, self.check_update)
-        self.show_stats(None)
         self.refresh_sources()
         if self.cfg.get("pip_enabled"):
             self.root.after(400, lambda: self.toggle_pip(True))
         if STARTUP_ARG in sys.argv and self.tray is not None:   # Windows 와 같이 켜질 땐 창 없이 트레이로
             self.tray_hint_shown = True
-            self.root.withdraw()
+        else:
+            self.show_window()
         if self.cfg.get("auto_start", True):        # 마을에선 안 울리니 켜자마자 감시
-            self.set_state("search", "곧 감시를 시작해요…")
+            self.set_state("search", "곧 감시를 시작해요")
             self.root.after(1000, lambda: None if self.running else self.start())
+        self.root.after(1500, self.sync_character)
 
-    # ---- 자동 업데이트: GitHub Release 에 새 버전이 있으면 물어보고 받아서 바꿔 끼운다
-    UPDATE_EVERY_MS = 6 * 3600 * 1000      # 켜 둔 채로도 6시간마다 새 버전 확인
+    # ---- 큰 창
+    def show_window(self):
+        self.dash.open()
+
+    def hide_to_tray(self):
+        """큰 창을 닫는다. 트레이에 있는 동안 웹 화면은 아예 없애서 게임 중 메모리를 안 쓴다."""
+        if self.tray is None:              # 트레이를 못 쓰면 그냥 끈다
+            self.on_close()
+            return
+        self.dash.close()
+        self.sync_cfg()
+        self.stats.save()
+        if not self.tray_hint_shown:
+            self.tray_hint_shown = True
+            msg = ("창을 닫아도 계속 지켜보고 소리로 알려줄게요." if self.running
+                   else "감시는 꺼져 있어요. 아이콘을 눌러 다시 열 수 있어요.")
+            try:
+                self.tray.notify(msg + " 끄려면 아이콘을 오른쪽 클릭 → 끝내기", "룬 알리미")
+            except Exception:
+                pass
+
+    def on_close(self):
+        self.dash.close(wait=2)
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+            self.tray = None
+        self.running = False
+        self.stats.save()
+        self.sync_cfg()
+        self.root.destroy()
+
+    def sync_cfg(self):
+        self.cfg["use_voice"] = False   # 목소리는 알림 소리 목록에서 고른다
+        save_config(self.cfg)
+
+    def set_state(self, state, detail=None):
+        self.ui["state"] = state
+        if detail is not None:
+            self.ui["detail"] = detail
+
+    # ---- 감시 켜기 · 끄기
+    def toggle(self):
+        if self.running:
+            self.running = False
+            self.set_state("idle", "")
+            self.ui.update(exp=("idle", ""), potion={}, map=None, blobs=[], map_note="", rune_since=None)
+            if self.pip is not None:
+                self.pip.refresh()
+            self.refresh_tray()
+            self.dash.push()
+        else:
+            self.start()
+
+    def start(self):
+        self.sync_cfg()
+        self.running = True
+        self.watch_gen = getattr(self, "watch_gen", 0) + 1   # 감시를 다시 켜면 이전 감시(멈춰 있던 것)는 깨어나도 끝나게
+        self.ui["exp"] = ("search", "")
+        self.set_state("search", "미니맵을 찾고 있어요")
+        if self.pip is not None:
+            self.pip.refresh()
+        self.refresh_tray()
+        self.dash.push()
+        threading.Thread(target=self.watch_loop, daemon=True).start()
+
+    def apply(self, rune, exp, preview, stats=None, potion=None):
+        ui = self.ui
+        self.set_state(*rune)
+        ui["rune_since"] = (ui["rune_since"] or time.time()) if rune[0] == "rune" else None
+        ui["exp"] = exp
+        if potion is not None:
+            ui["potion"] = potion
+        if isinstance(preview, str) or preview is None:
+            ui.update(map=None, blobs=[], map_note=preview or "")
+        else:
+            ui.update(map=preview[0], blobs=preview[1], map_note="")
+        if self.pip is not None:
+            self.pip.refresh()
+        self.dash.push()
+
+    def reset_stats(self):
+        self.stats.reset()
+        self.stats.main_need = None         # 초기화하면 본캐도 다시 정한다 (본캐를 바꿨을 때)
+        self.stats.save()
+
+    # ---- 업데이트 안내: 큰 창 안에서 보여 준다
+    def offer_update(self, info, popup):
+        self.ui["update"] = {**info, "popup": popup, "busy": False, "msg": ""}
+        self.dash.push()
+
+    def start_update(self):
+        u = self.ui["update"]
+        if not u or u["busy"]:
+            return
+        u.update(busy=True, msg="내려받을 준비 중")
+
+        def say(text):
+            u["msg"] = text
+            self.root.after(0, self.dash.push)
+        threading.Thread(target=self.install_update, args=(u, say, lambda: u.update(busy=False)), daemon=True).start()
+
+    def skip_update(self):
+        if self.ui["update"]:
+            self.cfg["skip_version"] = self.ui["update"]["version"]
+            save_config(self.cfg)
+            self.ui["update"] = None
+
+    # ---- 감시할 화면 고르기 (큰 창에서)
+    def choose_source(self, src, mode, remember):
+        self.cfg["capture_mode"] = "screen" if mode == "screen" else "wgc"
+        self.set_target(src, bool(remember))
+
+    # ---- 내 캐릭터
+    def hunt_history(self):
+        h = dict(self.stats.history)
+        h[today_str()] = self.stats.snapshot()
+        return h
+
+    def open_character(self):
+        """내 캐릭터 창 (넥슨 오픈 API 성장 기록)."""
+        if self.char_win is not None and self.char_win.exists():
+            self.char_win.lift()
+            return
+        self.char_win = CharacterWindow(self, C, FONT, DATA_DIR, self.hunt_history, lambda: save_config(self.cfg),
+                                        on_change=self.update_portrait)
+
+    def update_portrait(self):
+        """캐릭터가 바뀌었거나 새 기록을 받았다 → 큰 창의 캐릭터 칸을 다시 읽게."""
+        self.dash.character_changed()
+
+    def sync_character(self):
+        """넥슨 API 로 연결해 뒀으면 하루에 한 번 레벨·전투력과 다른 캐릭터 그림을 새로 받는다 (뒤에서, 창이 없어도 조용히)."""
+        self.root.after(3 * 3600 * 1000, self.sync_character)
+        if getattr(self, "_syncing", False) or (self.char_win is not None and self.char_win.exists()):
+            return                                  # 내 캐릭터 창이 열려 있으면 그 창이 받는다 (기록 파일을 같이 쓰므로)
+        self._syncing = True
+
+        def work():
+            try:
+                if refresh_growth(DATA_DIR, self.cfg.get("nexon_character", "")):
+                    self.root.after(0, self.update_portrait)
+            except Exception:
+                log_error("내 캐릭터 새로 받기")
+            finally:
+                self._syncing = False
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---- PIP · 시작 프로그램
+    def make_pip(self):
+        def data():
+            now, cfg, me = time.time(), self.cfg, sys.modules[__name__]
+            return small_view(Dashboard.rune_state(me, self, cfg, now), Dashboard.row_state(me, self, cfg, now),
+                              {"gained_pct": self.stats.gained_pct, "frag": self.stats.sol_erda}, self.running, self.ui["state"],
+                              cfg.get("pip_frag", True))
+        return SmallWindow(self, PIP_SCALES.get(self.cfg.get("pip_size"), 1.0), PIP_ALPHAS.get(self.cfg.get("pip_alpha"), 0.93),
+                           on_some_monitor, _use_app_icon, data, log_error)
+
+    def pip_moved(self, pos):
+        self.cfg["pip_pos"] = pos
+        save_config(self.cfg)
+
+    def edit_bless(self):
+        """작은 창을 오른쪽 클릭: 축복의 룬 뒤로 일반 룬을 몇 번 풀었는지 큰 창에서 맞춘다."""
+        self.dash.open(ask="bless")
+
+    def toggle_pip(self, on=None):
+        on = (self.pip is None) if on is None else on
+        if on and self.pip is None:
+            self.pip = self.make_pip()
+        elif not on and self.pip is not None:
+            self.pip.destroy()
+            self.pip = None
+        self.cfg["pip_enabled"] = on
+        save_config(self.cfg)
+        self.dash.push()
+
+    def toggle_startup(self):
+        on = not get_startup()
+        if not set_startup(on):
+            self.dash.toast("시작 프로그램 설정을 바꾸지 못했어요")
+            return
+        if self.tray is not None:
+            try:
+                self.tray.update_menu()
+                if not self.dash.visible():
+                    self.tray.notify("Windows 를 켜면 룬 알리미도 같이 켜져요." if on
+                                     else "이제 Windows 를 켜도 자동으로 켜지지 않아요.", "룬 알리미")
+            except Exception:
+                pass
+        self.dash.push()
 
     def check_update(self, popup=True):
-        """새 버전 확인. 앱을 켤 때(popup)는 안내 창을 띄우고, 켜 둔 사이 확인할 땐 헤더 버튼만 보여 준다."""
+        """새 버전 확인. 앱을 켤 때(popup)는 안내를 띄우고, 켜 둔 사이 확인할 땐 위쪽 버튼만 보여 준다."""
         if not (getattr(sys, "frozen", False) or os.environ.get("RUNE_ALERT_PRETEND_VERSION")):
             return                                   # 소스로 실행할 땐 확인 안 함 (exe 일 때만)
         self.root.after(self.UPDATE_EVERY_MS, lambda: self.check_update(popup=False))
@@ -2622,61 +2300,7 @@ class App:
                 self.root.after(0, lambda: self.offer_update(info, popup))
         threading.Thread(target=run, daemon=True).start()
 
-    def offer_update(self, info, popup):
-        self.update_info = info
-        self.update_btn.configure(text=f"새 버전 {info['version']}")
-        if not self.update_btn.winfo_manager():          # 아직 안 붙였으면 (창이 숨어 있어도 정확)
-            self.update_btn.pack(side="right", padx=(0, 8))
-        if popup:
-            self.show_update(info)
-
-    def show_update(self, info):
-        if self.update_win is not None and self.update_win.winfo_exists():
-            self.update_win.lift()
-            self.update_win.focus_force()
-            return
-        dlg, f, _ = self.option_dialog(f"새 버전 {info['version']}이 나왔어요")
-        self.update_win = dlg
-        ctk.CTkLabel(dlg, text=f"지금 버전 {APP_VERSION} → 새 버전 {info['version']}", font=f(12),
-                     text_color=C["sub"]).pack(anchor="w", padx=20)
-        box = ctk.CTkTextbox(dlg, width=440, height=200, corner_radius=10, font=f(12), fg_color=C["field"],
-                             text_color=C["text"], wrap="word")
-        box.insert("1.0", re.sub(r"[*`]", "", info["notes"]).strip() or "바뀐 내용이 적혀 있지 않아요.")
-        box.configure(state="disabled")
-        box.pack(padx=20, pady=(8, 8))
-        msg = ctk.CTkLabel(dlg, text="업데이트하면 앱이 잠깐 꺼졌다가 새 버전으로 다시 켜져요. 사냥 기록 · 설정은 그대로예요.",
-                           font=f(11), text_color=C["sub"], wraplength=440, justify="left")
-        msg.pack(anchor="w", padx=20, pady=(0, 10))
-        bar = ctk.CTkFrame(dlg, fg_color="transparent")
-        bar.pack(fill="x", padx=20, pady=(0, 16))
-
-        def skip():
-            self.cfg["skip_version"] = info["version"]
-            save_config(self.cfg)
-            self.update_btn.pack_forget()
-            dlg.destroy()
-
-        def start():
-            for b in btns:
-                b.configure(state="disabled")
-            threading.Thread(target=lambda: self.install_update(
-                info, msg, lambda: [b.configure(state="normal") for b in btns if b.winfo_exists()]), daemon=True).start()
-        btns = [
-            ctk.CTkButton(bar, text="이 버전 건너뛰기", width=110, height=32, corner_radius=16, font=f(12),
-                          fg_color="transparent", hover_color=C["accent_soft"], text_color=C["sub"], command=skip),
-            ctk.CTkButton(bar, text="업데이트", width=96, height=32, corner_radius=16, font=f(12, True),
-                          fg_color=C["accent"], hover_color=C["accent_hover"], command=start),
-            ctk.CTkButton(bar, text="나중에", width=70, height=32, corner_radius=16, font=f(12),
-                          fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                          command=dlg.destroy),
-        ]
-        btns[0].pack(side="left")
-        btns[1].pack(side="right")
-        btns[2].pack(side="right", padx=(0, 8))
-        dlg.after(50, lambda: (dlg.lift(), dlg.focus_force(), dlg.grab_set()))
-
-    def install_update(self, info, msg, on_fail=None):
-        say = lambda t: self.root.after(0, lambda: msg.configure(text=t))
+    def install_update(self, info, say, on_fail=None):
         try:
             work = Path(tempfile.gettempdir()) / "rune-alert-update"
             shutil.rmtree(work, ignore_errors=True)
@@ -2704,564 +2328,10 @@ class App:
             say("새 버전으로 다시 켜는 중…")
             self.root.after(800, self.on_close)
         except Exception as e:
-            say(f"업데이트를 못 했어요 ({type(e).__name__}). 나중에 다시 해 보거나 GitHub 에서 직접 받아 주세요.")
             if on_fail:
-                self.root.after(0, on_fail)          # 버튼 다시 누를 수 있게
+                on_fail()                            # 버튼 다시 누를 수 있게
+            say(f"업데이트를 못 했어요 ({type(e).__name__}). 나중에 다시 해 보거나 GitHub 에서 직접 받아 주세요.")
 
-    def fit_on_screen(self):
-        """창이 화면 아래로 잘리지 않게: 작업 표시줄을 뺀 화면 안 가운데에 놓는다."""
-        try:
-            self.root.update_idletasks()
-            wa = wt.RECT()
-            ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(wa), 0)   # SPI_GETWORKAREA (주 모니터)
-            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
-            r = wt.RECT()
-            ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r))
-            w, h = r.right - r.left, r.bottom - r.top          # 제목 표시줄까지 포함한 실제 크기
-            x = wa.left + max(0, (wa.right - wa.left - w) // 2)
-            y = wa.top + max(0, (wa.bottom - wa.top - h) // 2)
-            ctypes.windll.user32.SetWindowPos(hwnd, 0, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010)  # 크기 유지 · 순서 유지 · 포커스 안 뺏음
-        except Exception:
-            pass
-
-    def card(self, parent):
-        frame = ctk.CTkFrame(parent, fg_color=C["card"], corner_radius=16,
-                             border_width=1, border_color=C["line"])
-        frame.pack(fill="x", padx=8, pady=6)
-        return frame
-
-    def on_sound_selected(self, name):
-        for n, path in self.sound_items:
-            if n == name:
-                self.cfg["sound"] = path.stem
-                save_config(self.cfg)
-                alert(self.cfg)   # 고르면 바로 들려주기
-                return
-
-    def sync_cfg(self):
-        self.cfg["use_voice"] = False   # 목소리는 알림 소리 목록에서 고른다
-        save_config(self.cfg)
-
-    # ---- 상태 표시
-    def set_state(self, state, detail=None):
-        if state != self.state:
-            self.state = state
-            title, color, card_bg = STATES[state]
-            self.dot.configure(text_color=color)
-            self.state_label.configure(text=title, text_color=color if state == "rune" else C["text"])
-            self.status_card.configure(fg_color=card_bg,
-                                       border_color=color if state == "rune" else C["line"])
-        if detail is not None:
-            set_w(self.detail, text=detail)
-
-    def reset_stats(self):
-        from tkinter import messagebox
-        if not messagebox.askyesno("오늘 기록 초기화", "오늘 사냥 기록(경험치 · 사냥 시간 · 조각)을 모두 지울까요?\n"
-                                   "되돌릴 수 없어요.", parent=self.root, default="no", icon="warning"):
-            return
-        self.hist_shown = 0.0
-        self.stats.reset()
-        self.stats.main_need = None         # 초기화하면 본캐도 다시 정한다 (본캐를 바꿨을 때)
-        self.stats.save()
-        self.show_stats(None)
-
-    def show_stats(self, snap):
-        v = self.stat_values
-
-        def put(key, main, sub=" "):
-            set_w(v[key][0], text=main)
-            set_w(v[key][1], text=sub)
-
-        today = time.strftime("%m월 %d일").lstrip("0").replace(" 0", " ")
-        set_w(self.record_title, text=f"오늘 사냥 기록 · {today}")
-        if snap is None:
-            snap = self.stats.snapshot()
-        other = snap["gained_pct"] - snap["hunt_pct"]       # 퀘스트·보상, 앱을 끈 사이 오른 것
-        gain = [fmt_korean(snap["gained_exp"])] if snap["gained_exp"] else []
-        if other >= 0.01:
-            gain.append(f"사냥 외 +{other:.2f}%")
-        put("gain", f"+{snap['gained_pct']:.3f}%", " · ".join(gain) or " ")
-        rt = snap.get("rate_today")
-        subs = []
-        if snap["hunt_seconds"] - snap.get("main_seconds", snap["hunt_seconds"]) >= 60:   # 부캐로도 사냥함
-            subs.append(f"본캐 {fmt_duration(snap['main_seconds'])}")
-        if rt is not None:
-            subs.append(f"시간당 +{rt:.3f}%")
-        put("time", fmt_duration(snap["hunt_seconds"]), " · ".join(subs) or "실제로 사냥한 시간")
-        put("frag", f"+{snap['sol_erda']}개",
-            f"지금 {snap['frag_last']}개" if snap["frag_last"] is not None else "솔 에르다 창을 찾는 중")
-        parts = []
-        if snap["pct"] is not None:
-            parts.append(f"지금 {snap['pct']:.3f}%")
-        if snap["levels"]:
-            parts.append(f"레벨업 {snap['levels']}번!")
-        eta = level_eta(snap)
-        if eta:
-            parts.append(eta)
-        set_w(self.level_label, text=" · ".join(parts))
-        if time.time() - self.hist_shown > 5:
-            self.show_history()
-
-    def open_calendar(self):
-        """달력: 날짜마다 얻은 경험치 · 조각 · 사냥 시간. 위에는 그 달 합계."""
-        import calendar
-        import datetime
-        if getattr(self, "cal_win", None) is not None and self.cal_win.winfo_exists():
-            self.cal_win.lift()
-            self.cal_win.focus_force()
-            return
-        f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
-        dlg = self.cal_win = ctk.CTkToplevel(self.root, fg_color=C["bg"])
-        dlg.title("사냥 달력")
-        dlg.resizable(False, False)
-        dlg.transient(self.root)
-        today = datetime.date.today()
-        view = {"y": today.year, "m": today.month}
-
-        head = ctk.CTkFrame(dlg, fg_color="transparent")
-        head.pack(fill="x", padx=16, pady=(14, 4))
-        nav = dict(width=32, height=28, corner_radius=14, font=f(14, True), fg_color=C["accent_soft"],
-                   hover_color=C["accent_hover_soft"], text_color=C["accent_text"])
-        ctk.CTkButton(head, text="‹", command=lambda: move(-1), **nav).pack(side="left")
-        title = ctk.CTkLabel(head, text="", font=f(16, True), text_color=C["text"], width=130)
-        title.pack(side="left", padx=6)
-        ctk.CTkButton(head, text="›", command=lambda: move(1), **nav).pack(side="left")
-        total = ctk.CTkLabel(head, text="", font=f(12), text_color=C["sub"])
-        total.pack(side="right")
-
-        grid = ctk.CTkFrame(dlg, fg_color="transparent")
-        grid.pack(padx=12, pady=(4, 14))
-        for i, name in enumerate("월화수목금토일"):
-            ctk.CTkLabel(grid, text=name, font=f(11, True), height=20,
-                         text_color="#E2525C" if i == 6 else ("#5BB8D6" if i == 5 else C["sub"])).grid(row=0, column=i)
-        cells = []
-        for r_ in range(6):
-            for c_ in range(7):
-                box = ctk.CTkFrame(grid, fg_color=C["card"], corner_radius=10, width=104, height=84,
-                                   border_width=1, border_color=C["line"])
-                box.grid(row=r_ + 1, column=c_, padx=3, pady=3)
-                box.pack_propagate(False)
-                day = ctk.CTkLabel(box, text="", font=f(11, True), height=16, anchor="w")
-                day.pack(fill="x", padx=8, pady=(5, 1))
-                lines = [ctk.CTkLabel(box, text="", font=f(10), height=15, anchor="w") for _ in range(3)]
-                for ln in lines:
-                    ln.pack(fill="x", padx=8)
-                cells.append((box, day, lines))
-
-        def record(d):
-            if d == today:
-                return {k: getattr(self.stats, k) for k in HISTORY_KEYS}
-            return self.stats.history.get(d.isoformat())
-
-        def move(step):
-            m = view["m"] + step
-            view["y"], view["m"] = view["y"] + (m - 1) // 12, (m - 1) % 12 + 1
-            draw()
-
-        def draw():
-            y, m = view["y"], view["m"]
-            title.configure(text=f"{y}년 {m}월")
-            weeks = calendar.Calendar(firstweekday=0).monthdatescalendar(y, m)
-            sums = {"gained_pct": 0.0, "sol_erda": 0, "hunt_seconds": 0.0}
-            for i, (box, day, lines) in enumerate(cells):
-                d = weeks[i // 7][i % 7] if i // 7 < len(weeks) else None
-                if i // 7 >= len(weeks):          # 그 달이 5주면 6번째 줄은 숨김
-                    box.grid_remove()
-                    continue
-                box.grid()
-                if d is None or d.month != m:
-                    box.configure(fg_color="transparent", border_color=C["bg"])
-                    day.configure(text="")
-                    for ln in lines:
-                        ln.configure(text="")
-                    continue
-                rec = record(d) or {}
-                pct, frag, secs = rec.get("gained_pct", 0) or 0, rec.get("sol_erda", 0) or 0, rec.get("hunt_seconds", 0) or 0
-                for k in sums:
-                    sums[k] += rec.get(k, 0) or 0
-                played = pct or frag or secs
-                is_today = d == today
-                box.configure(fg_color=C["accent_soft"] if is_today else C["card"],
-                              border_color=C["accent"] if is_today else C["line"])
-                wd = d.weekday()
-                day.configure(text=f"{d.day}" + ("  오늘" if is_today else ""),
-                              text_color=C["accent_text"] if is_today else
-                              ("#E2525C" if wd == 6 else ("#5BB8D6" if wd == 5 else C["text"])))
-                vals = [(f"경험치 +{pct:.2f}%", "#F5D06B"), (f"조각 {frag}개", "#B9A2FF"),
-                        (f"사냥 {fmt_duration(secs)}", C["text"])] if played else [("", C["sub"])] * 3
-                for ln, (t, col) in zip(lines, vals):
-                    ln.configure(text=t if played and t else "", text_color=col)
-                if played:
-                    if not frag:
-                        lines[1].configure(text="조각 -", text_color=C["gray"])
-            total.configure(text=f"이번 달 합계 · 경험치 +{sums['gained_pct']:.2f}%"
-                                 f" · 조각 {sums['sol_erda']}개 · 사냥 {fmt_duration(sums['hunt_seconds'])}")
-
-        draw()
-        dlg.after(50, lambda: (dlg.lift(), dlg.focus_force()))
-
-    def show_history(self):
-        self.hist_shown = time.time()
-        e = self.stats.efficiency()
-        parts = []
-        if e["rate_week"]:
-            parts.append(f"시간당 +{e['rate_week']:.3f}%")
-        if e["per_day"]:
-            parts.append(f"사냥한 날 하루 평균 +{e['per_day']:.2f}%")
-        set_w(self.week_label, text=" · ".join(parts))
-        days = "월화수목금토일"
-        import datetime
-        for i, ((d, rec), cells) in enumerate(zip(self.stats.recent(7), self.hist_rows)):
-            dt = datetime.date.fromisoformat(d)
-            name = "오늘" if i == 0 else ("어제" if i == 1 else f"{dt.month}/{dt.day} ({days[dt.weekday()]})")
-            played = rec and (rec["hunt_seconds"] or rec["gained_pct"] or rec.get("sol_erda"))
-            color = C["text"] if played else C["gray"]
-            cells[0].configure(text=name, text_color=C["accent_text"] if i == 0 else color)
-            cells[1].configure(text=fmt_duration(rec["hunt_seconds"]) if played else "-", text_color=color)
-            cells[2].configure(text=f"+{rec['gained_pct']:.2f}%" if played else "-", text_color=color)
-            frag = rec.get("sol_erda", 0) if rec else 0
-            cells[3].configure(text=str(frag) if frag else "-", text_color=color if frag else C["gray"])
-
-    # ---- 버프 알림 줄
-    ROW_COLS = (108, 410, 150, 130, 140, 168, 40)    # 알림 표 칸 폭 (제목 줄과 같이 쓴다)
-
-    def build_row(self, parent, f, label, enabled, on_toggle, on_edit, badge=None):
-        """알림 한 줄: 켜기 스위치 | 아이콘·이름 | 알림 시점 | 알림까지 | 반복 | 상태 | ›"""
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=12, pady=6)
-        for col, w in enumerate(self.ROW_COLS):
-            row.grid_columnconfigure(col, minsize=w)
-        w = {}
-
-        sw = ctk.CTkSwitch(row, text="", width=46, progress_color=C["accent"], button_color="#FFFFFF",
-                           button_hover_color="#FFFFFF", command=on_toggle)
-        sw.grid(row=0, column=0, rowspan=2, sticky="w", padx=(4, 0))
-        w["sw_text"] = ctk.CTkLabel(row, text="", font=f(14, True), text_color=C["text"])
-        w["sw_text"].grid(row=0, column=0, rowspan=2, sticky="w", padx=(52, 0))
-        if enabled:
-            sw.select()
-        w["sw"] = sw
-
-        icons = ctk.CTkFrame(row, fg_color="transparent", width=410, height=46)   # 아이콘 수가 바뀌어도 창 폭은 그대로
-        icons.grid(row=0, column=1, rowspan=2, sticky="w")
-        icons.pack_propagate(False)
-        w["icons"] = []
-        if badge:          # 룬 · 사냥 · 부스터: 아이콘 하나 + 이름. badge = 그림 파일 이름 또는 (글자, 색)
-            if isinstance(badge, str):
-                pil = Image.open(ASSETS / badge).convert("RGBA")
-                ctk.CTkLabel(icons, text="", width=44, height=44, fg_color=C["field"], corner_radius=10,
-                             image=ctk.CTkImage(light_image=pil, size=(36, 36))).pack(side="left", padx=(0, 6))
-            else:
-                ctk.CTkLabel(icons, text=badge[0], width=44, height=44, fg_color=C["field"], corner_radius=10,
-                             font=f(18 if len(badge[0]) == 1 else 12, True), text_color=badge[1]).pack(side="left", padx=(0, 6))
-            w["name"] = ctk.CTkLabel(icons, text=label, font=f(15, True), text_color=C["text"])
-            w["name"].pack(side="left", padx=4)
-        else:
-            for _ in range(5):
-                lb = ctk.CTkLabel(icons, text="", width=40, height=40, fg_color=C["field"], corner_radius=8)
-                w["icons"].append(lb)
-            w["name"] = ctk.CTkLabel(icons, text=label, font=f(15, True), text_color=C["text"])
-
-        def value(col, cmd=None):
-            if cmd:
-                b = ctk.CTkButton(row, text="", font=f(16, True), text_color=C["text"], fg_color="transparent",
-                                  hover_color=C["accent_soft"], height=26, width=10, anchor="w", command=cmd)
-                b.grid(row=0, column=col, rowspan=2, sticky="w")
-                return b
-            lb = ctk.CTkLabel(row, text="", font=f(16, True), text_color=C["text"], height=26, anchor="w")
-            lb.grid(row=0, column=col, rowspan=2, sticky="w")
-            return lb
-
-        w["before"] = value(2, on_edit)
-        w["until"] = value(3)
-        w["repeat"] = value(4, on_edit)
-        w["status"] = ctk.CTkLabel(row, text="", font=f(15, True), text_color=C["mint"], anchor="w")
-        w["status"].grid(row=0, column=5, rowspan=2, sticky="w")
-        ctk.CTkButton(row, text="›", width=34, height=34, corner_radius=17, font=f(20, True),
-                      fg_color="transparent", hover_color=C["accent_soft"], text_color=C["sub"],
-                      command=on_edit).grid(row=0, column=6, rowspan=2)
-        return w
-
-    # ---- 룬 · 사냥 확인 줄
-    def toggle_main(self, kind):
-        self.cfg[f"{kind}_enabled"] = bool(self.main_rows[kind]["sw"].get())
-        save_config(self.cfg)
-        self.refresh_main_rows()
-
-    def refresh_main_rows(self):
-        for kind, w in self.main_rows.items():
-            on = self.cfg[f"{kind}_enabled"]
-            w["sw_text"].configure(text="켜짐" if on else "꺼짐", text_color=C["text"] if on else C["sub"])
-        rep = self.cfg["repeat_seconds"]
-        self.main_rows["rune"]["before"].configure(text="룬이 뜨면 ✎")
-        self.main_rows["rune"]["repeat"].configure(text=f"{rep}초마다" if rep else "한 번만")
-        lim = self.cfg["exp_idle_seconds"]
-        self.main_rows["exp"]["before"].configure(text=f"{lim}초 멈춤 ✎")
-        self.main_rows["exp"]["repeat"].configure(text=f"{lim}초마다")
-        if not self.running:
-            for kind, w in self.main_rows.items():
-                on = self.cfg[f"{kind}_enabled"]
-                set_w(w["until"], text="--")
-                set_w(w["status"], text="● 감지 대기" if on else "● 꺼짐",
-                      text_color="#5BB8D6" if on else C["gray"])
-
-    def update_main_rows(self, rune_state, exp_state):
-        """감시 중 룬 · 사냥 줄의 상태 칸."""
-        rs = {"off": ("● 꺼짐", C["gray"]), "search": ("● 미니맵 찾는 중", "#F5B14C"),
-              "watch": ("● 감지 중", C["mint"]), "rune": ("● 룬 있어요!", C["rune"])}.get(rune_state)
-        if rs:
-            set_w(self.main_rows["rune"]["status"], text=rs[0], text_color=rs[1])
-        es = {"off": ("● 꺼짐", C["gray"]), "search": ("● 찾는 중", "#F5B14C"), "wait": ("● 확인 중", "#F5B14C"),
-              "ok": ("● 사냥 중", C["mint"]), "stopped": ("● 멈췄어요!", "#E2525C")}.get(exp_state)
-        if not self.cfg["exp_enabled"]:
-            es = ("● 알림 꺼짐", C["gray"])
-        if es:
-            set_w(self.main_rows["exp"]["status"], text=es[0], text_color=es[1])
-        idle = self.exp_idle_now
-        lim = self.cfg["exp_idle_seconds"]
-        until = self.main_rows["exp"]["until"]
-        if not self.cfg["exp_enabled"]:
-            set_w(until, text="--")
-        elif exp_state == "ok" and idle is not None:
-            set_w(until, text=fmt_secs(max(0, lim - idle)))
-        elif exp_state == "stopped":
-            set_w(until, text="지금!")
-        else:
-            set_w(until, text="--")
-
-    def option_dialog(self, title):
-        dlg = ctk.CTkToplevel(self.root, fg_color=C["bg"])
-        dlg.title(title)
-        dlg.resizable(False, False)
-        dlg.transient(self.root)
-        f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
-        seg = dict(font=f(12), height=30, corner_radius=15, selected_color=C["accent"],
-                   selected_hover_color=C["accent_hover"], unselected_color=C["field"],
-                   unselected_hover_color=C["accent_soft"], fg_color=C["field"], text_color=C["text"])
-        ctk.CTkLabel(dlg, text=title, font=f(15, True), text_color=C["text"]).pack(anchor="w", padx=20, pady=(18, 10))
-        return dlg, f, seg
-
-    def dialog_footer(self, dlg, f, listen):
-        bar = ctk.CTkFrame(dlg, fg_color="transparent")
-        bar.pack(fill="x", padx=20, pady=(0, 16))
-        ctk.CTkButton(bar, text="▶ 소리 듣기", width=90, height=32, corner_radius=16, font=f(12),
-                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                      command=listen).pack(side="left")
-        ctk.CTkButton(bar, text="닫기", width=70, height=32, corner_radius=16, font=f(12, True),
-                      fg_color=C["accent"], hover_color=C["accent_hover"], command=dlg.destroy).pack(side="right")
-        dlg.after(50, lambda: (dlg.lift(), dlg.focus_force(), dlg.grab_set()))
-
-    def edit_rune(self):
-        dlg, f, seg = self.option_dialog("룬 알림 설정")
-        ctk.CTkLabel(dlg, text="알림 소리", font=f(11), text_color=C["sub"]).pack(anchor="w", padx=20)
-        names = [n for n, _ in self.sound_items] or ["(sounds 폴더에 wav 없음)"]
-        menu = ctk.CTkOptionMenu(
-            dlg, values=names, width=220, height=30, corner_radius=10, font=f(12),
-            dropdown_font=f(12), fg_color=C["field"], button_color=C["accent"],
-            button_hover_color=C["accent_hover"], text_color=C["text"],
-            dropdown_fg_color=C["card"], dropdown_hover_color=C["accent_soft"],
-            dropdown_text_color=C["text"], dynamic_resizing=False, command=self.on_sound_selected)
-        menu.set(next((n for n, pth in self.sound_items if pth.stem == self.cfg.get("sound")), names[0]))
-        menu.pack(anchor="w", padx=20, pady=(4, 12))
-        ctk.CTkLabel(dlg, text="룬이 계속 있으면 다시 알림", font=f(11), text_color=C["sub"]).pack(anchor="w", padx=20)
-
-        def save(v):
-            self.cfg["repeat_seconds"] = REPEAT_OPTIONS[v]
-            save_config(self.cfg)
-            self.refresh_main_rows()
-        r = ctk.CTkSegmentedButton(dlg, values=list(REPEAT_OPTIONS), command=save, **seg)
-        r.set(next((k for k, v in REPEAT_OPTIONS.items() if v == self.cfg["repeat_seconds"]), "30초"))
-        r.pack(anchor="w", padx=20, pady=(4, 14))
-        self.dialog_footer(dlg, f, lambda: alert(self.cfg))
-
-    def edit_exp(self):
-        dlg, f, seg = self.option_dialog("사냥 확인 설정")
-        ctk.CTkLabel(dlg, text="경험치가 이만큼 안 오르면 알림 (마을에선 안 울려요)", font=f(11),
-                     text_color=C["sub"]).pack(anchor="w", padx=20)
-
-        def save(v):
-            self.cfg["exp_idle_seconds"] = EXP_OPTIONS[v]
-            save_config(self.cfg)
-            self.refresh_main_rows()
-        r = ctk.CTkSegmentedButton(dlg, values=list(EXP_OPTIONS), command=save, **seg)
-        r.set(next((k for k, v in EXP_OPTIONS.items() if v == self.cfg["exp_idle_seconds"]), "30초"))
-        r.pack(anchor="w", padx=20, pady=(4, 14))
-        self.dialog_footer(dlg, f, alert_exp)
-
-    def potion_icon_image(self, kind, icon=None):
-        """실제 버프 아이콘(시간 글자 포함). 없으면 저장해 둔 아이콘을 흐리게."""
-        if icon is None:
-            cache = self.__dict__.setdefault("_dim_icons", {})
-            if kind not in cache:
-                cache[kind] = self._potion_icon_image(kind)
-            return cache[kind]
-        return self._potion_icon_image(kind, icon)
-
-    def _potion_icon_image(self, kind, icon=None):
-        if icon is None:
-            data = np.fromfile(str(ASSETS / POTIONS[kind]["icon"]), np.uint8)
-            icon = cv2.imdecode(data, cv2.IMREAD_COLOR)
-            icon = cv2.addWeighted(icon, 0.45, np.full_like(icon, 250), 0.55, 0)
-        pil = Image.fromarray(cv2.cvtColor(icon, cv2.COLOR_BGR2RGB)).resize((60, 60), Image.NEAREST)
-        return ctk.CTkImage(light_image=pil, size=(38, 38))
-
-    def on_volume(self, value, save=True):
-        v = int(round(float(value)))
-        VOLUME["value"] = v
-        self.vol_label.configure(text=f"{v}%")
-        self.vol_icon.configure(text="🔇" if v == 0 else ("🔉" if v < 50 else "🔊"))
-        if save:
-            self.cfg["volume"] = v
-            save_config(self.cfg)
-
-    def default_potion_icons(self, row_kind):
-        """버프창에 아이콘이 없을 때: 저장해 둔 그림을 흐리게 + 이름."""
-        w = self.potion_rows[row_kind]
-        for lb, k in zip(w["icons"], BUFF_ROWS[row_kind][1]):
-            lb.configure(image=self.potion_icon_image(k))
-            lb.pack(side="left", padx=(0, 6))
-        w["name"].pack(side="left", padx=4)
-
-    def toggle_potion(self, kind):
-        ps = self.cfg["potion_settings"][kind]
-        ps["enabled"] = bool(self.potion_rows[kind]["sw"].get())
-        save_config(self.cfg)
-        self.refresh_potion_settings(kind)
-
-    def refresh_potion_settings(self, kind):
-        w, ps = self.potion_rows[kind], self.cfg["potion_settings"][kind]
-        set_w(w["sw_text"], text="켜짐" if ps["enabled"] else "꺼짐",
-              text_color=C["text"] if ps["enabled"] else C["sub"])
-        set_w(w["before"], text=f"{ps['before']}초 전 ✎")
-        set_w(w["repeat"], text="사용 안 함" if not ps["repeat"] else f"{ps['repeat']}초마다")
-
-    def reset_potion_rows(self):
-        for kind, w in self.potion_rows.items():
-            self.refresh_potion_settings(kind)
-            for lb in w["icons"]:
-                lb.pack_forget()
-            w["name"].pack_forget()
-            self.default_potion_icons(kind)
-            w["icon_sig"] = ()                  # 지금 기본 아이콘을 보여 주는 중
-            set_w(w["until"], text="--")
-            on = self.cfg["potion_settings"][kind]["enabled"]
-            set_w(w["status"], text="● 감지 대기" if on else "● 꺼짐", text_color="#5BB8D6" if on else C["gray"])
-
-    def show_potions(self, data):
-        for kind, d in data.items():
-            w = self.potion_rows[kind]
-            ps = self.cfg["potion_settings"][kind]
-            self.refresh_potion_settings(kind)
-            icons = d["icons"][:5]
-            sig = tuple(ic.tobytes() for ic in icons)
-            old = w.get("icon_sig")
-            if old != sig:
-                w["icon_sig"] = sig
-                if icons and old and len(old) == len(sig):
-                    # 아이콘 수가 같으면 (시간 숫자만 바뀜) 떼었다 붙이지 않고 바뀐 그림만 바꾼다
-                    for lb, ic, a, b in zip(w["icons"], icons, old, sig):
-                        if a != b:
-                            lb.configure(image=self.potion_icon_image(kind, ic))
-                else:
-                    for lb in w["icons"]:
-                        lb.pack_forget()
-                    w["name"].pack_forget()
-                    if icons:
-                        for lb, ic in zip(w["icons"], icons):
-                            lb.configure(image=self.potion_icon_image(kind, ic))
-                            lb.pack(side="left", padx=(0, 6))
-                    else:
-                        self.default_potion_icons(kind)
-            secs = d["secs"]
-            if not ps["enabled"] or not d.get("active", bool(icons)):
-                set_w(w["until"], text="--")
-            elif secs is None:
-                set_w(w["until"], text="10분 이상")
-            else:
-                set_w(w["until"], text=fmt_secs(max(0, secs - ps["before"])) if secs > ps["before"] else "지금!")
-            status = {"off": ("● 꺼짐", C["gray"]), "wait": ("● 감지 대기", "#5BB8D6"),
-                      "watch": ("● 감지 중", C["mint"]), "alert": ("● 곧 끝나요!", "#E2525C")}[d["status"]]
-            set_w(w["status"], text=status[0], text_color=status[1])
-
-    def edit_potion(self, kind):
-        ps = self.cfg["potion_settings"][kind]
-        dlg = ctk.CTkToplevel(self.root, fg_color=C["bg"])
-        label = BUFF_ROWS[kind][0]
-        dlg.title(f"{label} 알림 설정")
-        dlg.resizable(False, False)
-        dlg.transient(self.root)
-        f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
-        seg = dict(font=f(12), height=30, corner_radius=15, selected_color=C["accent"],
-                   selected_hover_color=C["accent_hover"], unselected_color=C["field"],
-                   unselected_hover_color=C["accent_soft"], fg_color=C["field"], text_color=C["text"])
-        ctk.CTkLabel(dlg, text=f"{label} 알림 설정", font=f(15, True),
-                     text_color=C["text"]).pack(anchor="w", padx=20, pady=(18, 10))
-        sounds = buff_sound_items(kind)
-
-        def pick_sound(name):
-            ps["sound"] = next(k for k, n, _ in sounds if n == name)
-            save_config(self.cfg)
-            alert_potion(kind, ps["sound"])          # 고르면 바로 들려주기
-        ctk.CTkLabel(dlg, text="알림 소리", font=f(11), text_color=C["sub"]).pack(anchor="w", padx=20)
-        sm = ctk.CTkOptionMenu(
-            dlg, values=[n for _, n, _ in sounds], width=260, height=30, corner_radius=10, font=f(12),
-            dropdown_font=f(12), fg_color=C["field"], button_color=C["accent"],
-            button_hover_color=C["accent_hover"], text_color=C["text"],
-            dropdown_fg_color=C["card"], dropdown_hover_color=C["accent_soft"],
-            dropdown_text_color=C["text"], dynamic_resizing=False, command=pick_sound)
-        sm.set(next((n for k, n, _ in sounds if k == ps.get("sound")), sounds[0][1]))
-        sm.pack(anchor="w", padx=20, pady=(4, 12))
-        before_opts = {"5초 전": 5, "10초 전": 10, "20초 전": 20, "30초 전": 30, "1분 전": 60}
-        repeat_opts = {"사용 안 함": 0, "3초마다": 3, "5초마다": 5, "10초마다": 10}
-
-        def save(*_):
-            ps["before"] = before_opts[b.get()]
-            ps["repeat"] = repeat_opts[r.get()]
-            save_config(self.cfg)
-            self.refresh_potion_settings(kind)
-
-        ctk.CTkLabel(dlg, text="알림 시점 (끝나기 몇 초 전에 알릴까요?)", font=f(11),
-                     text_color=C["sub"]).pack(anchor="w", padx=20)
-        b = ctk.CTkSegmentedButton(dlg, values=list(before_opts), command=save, **seg)
-        b.set(next((k for k, v in before_opts.items() if v == ps["before"]), "10초 전"))
-        b.pack(anchor="w", padx=20, pady=(4, 12))
-        ctk.CTkLabel(dlg, text="반복 (끝날 때까지 다시 알림)", font=f(11),
-                     text_color=C["sub"]).pack(anchor="w", padx=20)
-        r = ctk.CTkSegmentedButton(dlg, values=list(repeat_opts), command=save, **seg)
-        r.set(next((k for k, v in repeat_opts.items() if v == ps["repeat"]), "사용 안 함"))
-        r.pack(anchor="w", padx=20, pady=(4, 14))
-        bar = ctk.CTkFrame(dlg, fg_color="transparent")
-        bar.pack(fill="x", padx=20, pady=(0, 16))
-        ctk.CTkButton(bar, text="▶ 소리 듣기", width=90, height=32, corner_radius=16, font=f(12),
-                      fg_color=C["accent_soft"], hover_color=C["accent_hover_soft"], text_color=C["accent_text"],
-                      command=lambda: alert_potion(kind, ps.get("sound"))).pack(side="left")
-        ctk.CTkButton(bar, text="닫기", width=70, height=32, corner_radius=16, font=f(12, True),
-                      fg_color=C["accent"], hover_color=C["accent_hover"], command=dlg.destroy).pack(side="right")
-        dlg.after(50, lambda: (dlg.lift(), dlg.focus_force(), dlg.grab_set()))
-
-    def set_exp(self, state, text):
-        set_w(self.exp_dot, text_color=EXP_COLORS[state])
-        set_w(self.exp_label, text=text, text_color="#E2525C" if state == "stopped" else C["sub"])
-
-    def show_preview(self, img, blobs):
-        sig = (img.shape, hash(img.tobytes()), tuple(blobs))
-        if sig == getattr(self, "_preview_sig", None):
-            return
-        self._preview_sig = sig
-        view = img.copy()
-        for x, y, w, h in blobs:
-            cv2.rectangle(view, (x - 3, y - 3), (x + w + 3, y + h + 3), (80, 230, 255), 2)
-        scale = min(self.PREVIEW_W / view.shape[1], self.PREVIEW_H / view.shape[0])
-        size = (max(1, int(view.shape[1] * scale)), max(1, int(view.shape[0] * scale)))
-        pil = Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
-        self.preview.configure(image=ctk.CTkImage(light_image=pil, size=size), text="")
-        self.preview._last_kw = None
-
-    def clear_preview(self, text="감시를 시작하면 미니맵이 여기 보여요"):
-        self._preview_sig = None
-        set_w(self.preview, image=None, text=text)
-
-    # ---- 대상 선택
     def list_sources(self):
         sources = []
         for w in list_windows():
@@ -3272,20 +2342,6 @@ class App:
                 sources.append({"kind": "monitor", "index": i, "size": f"{m['width']}x{m['height']}",
                                 "primary": m["left"] == 0 and m["top"] == 0})
         return sources
-
-    @staticmethod
-    def maple_monitor():
-        """메이플 창(가운데)이 있는 모니터 번호. 없으면 None."""
-        hwnd = find_window_by_exe(DEFAULT_EXE)
-        r = client_rect(hwnd) if hwnd else None
-        if r is None:
-            return None
-        cx, cy = r["left"] + r["width"] // 2, r["top"] + r["height"] // 2
-        with mss.MSS() as sct:
-            for i, m in enumerate(sct.monitors[1:], start=1):
-                if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
-                    return i
-        return None
 
     @staticmethod
     def is_maple(s):
@@ -3330,66 +2386,7 @@ class App:
         if save and (self.cfg.get("remember_source") or remember is None):
             self.cfg["source"] = {k: v for k, v in s.items() if k in ("kind", "exe", "title", "index")}
         save_config(self.cfg)
-        self.update_source_card()
-        if not self.running:
-            self.set_state("idle", f"{self.describe(s)} 을(를) 지켜볼게요.")
-
-    def update_source_card(self, frame=None):
-        s = self.target
-        if s["kind"] == "window":
-            name = "MapleStory" if self.is_maple(s) else (s["title"][:20] or s["exe"])
-            sub = s["exe"]
-        else:
-            name, sub = f"모니터 {s['index']} 전체 화면", s.get("size", "")
-        self.source_name.configure(text=name)
-        self.source_sub.configure(text=sub)
-        self.mode_chip.configure(text=" 기본 공유 " if self.cfg.get("capture_mode", "wgc") == "wgc" else " 호환 공유 ")
-        if frame is not None:
-            pic = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            self.source_thumb.configure(image=ctk.CTkImage(light_image=fit(pic, 160, 90), size=(80, 45)))
-        elif s["kind"] == "window":
-            def load(hwnd=s["hwnd"], maple=self.is_maple(s)):
-                img = self.maple_snapshot() if maple else window_thumbnail(hwnd)
-                self.root.after(0, lambda: self.source_thumb.configure(
-                    image=ctk.CTkImage(light_image=fit(img, 160, 90), size=(80, 45))))
-            threading.Thread(target=load, daemon=True).start()
-
-    def maple_snapshot(self):
-        """게임 창 그림 한 장 (PrintWindow 가 막혀 있어서 그래픽 캡처로)."""
-        hwnd = find_window_by_exe("MapleStory.exe")
-        if not hwnd or WindowsCapture is None:
-            return None
-        try:
-            st = WindowStream(hwnd)
-            t0 = time.time()
-            while st.frame is None and time.time() - t0 < 1.5:
-                time.sleep(0.05)
-            frame = st.frame
-            st.stop()
-            return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)) if frame is not None else None
-        except Exception:
-            return None
-
-    def open_share(self):
-        sources = self.list_sources()
-        cur = next((i for i, s in enumerate(sources) if s["kind"] == self.target["kind"] and (
-            (s["kind"] == "window" and s["hwnd"] == self.target.get("hwnd")) or
-            (s["kind"] == "monitor" and s["index"] == self.target.get("index")))), None)
-        dlg = ShareDialog(self.root, C, FONT, sources, cur, self.cfg.get("capture_mode", "wgc"),
-                          bool(self.cfg.get("remember_source")), maple_frame=self.maple_snapshot,
-                          is_maple=self.is_maple, maple_monitor=self.maple_monitor())
-        self.root.wait_window(dlg)
-        if not dlg.result:
-            return
-        src, mode, remember = dlg.result
-        self.cfg["capture_mode"] = mode
-        self.set_target(src, remember)
-
-    @staticmethod
-    def describe(s):
-        if s["kind"] == "window":
-            return s["exe"]
-        return f"모니터 {s['index']}"
+        self.dash.push()
 
     def target_rect(self):
         """감시 대상의 현재 화면 영역. 창이 다시 열렸으면 같은 exe로 다시 찾는다."""
@@ -3421,14 +2418,13 @@ class App:
     def pick_manual(self):
         was_running = self.running
         self.running = False
-        self.root.withdraw()
-        self.root.update()
+        self.dash.hide_for_capture()
         time.sleep(0.3)
         with mss.MSS() as sct:
             mon = sct.monitors[0]
             img = np.array(sct.grab(mon))[:, :, :3].copy()
         sel = RegionSelector(self.root, img, mon["left"], mon["top"]).result
-        self.root.deiconify()
+        self.dash.open()
         if sel:
             x, y, w, h = sel
             self.cfg["manual_region"] = {"left": mon["left"] + x, "top": mon["top"] + y,
@@ -3441,57 +2437,10 @@ class App:
         self.cfg["manual_region"] = None
         save_config(self.cfg)
         if not self.running:
-            self.set_state("idle", "미니맵 자동 인식으로 돌아갔어요.")
-
-    # ---- 감시
-    def toggle(self):
-        if self.running:
-            self.running = False
-            self.toggle_btn.configure(text="감시 시작", fg_color=C["accent"], hover_color=C["accent_hover"])
-            self.set_state("idle", "멈췄어요. 다시 누르면 이어서 지켜볼게요.")
-            self.set_exp("idle", "멈춤")
-            self.reset_potion_rows()
-            if self.pip is not None:
-                self.pip.update(None)
-                self.pip.refresh_watch_btn()
-            self.clear_preview()
-            self.refresh_tray()
-        else:
-            self.start()
-
-    def start(self):
-        self.sync_cfg()
-        self.running = True
-        self.watch_gen = getattr(self, "watch_gen", 0) + 1   # 감시를 다시 켜면 이전 감시(멈춰 있던 것)는 깨어나도 끝나게
-        self.set_exp("wait", "경험치바를 찾는 중…")
-        self.toggle_btn.configure(text="감시 멈추기", fg_color="#3A3F4A", hover_color="#474D5A")
-        self.set_state("search", "미니맵을 찾고 있어요…")
-        if self.pip is not None:
-            self.pip.refresh_watch_btn()
-        self.refresh_tray()
-        threading.Thread(target=self.watch_loop, daemon=True).start()
+            self.dash.push()
 
     def post(self, *args):
         self.root.after(0, lambda: self.running and self.apply(*args))
-
-    def apply(self, rune, exp, preview, stats=None, potion=None, pip=None):
-        if pip is not None and self.pip is not None:
-            self.pip.update(pip)
-        if self.root.state() in ("withdrawn", "iconic"):     # 큰 창이 숨어 있으면 그릴 필요 없음 (PIP 만)
-            return
-        self.set_state(*rune)
-        self.set_exp(*exp)
-        self.update_main_rows(rune[0], exp[0])
-        if potion is not None:
-            self.show_potions(potion)
-        if stats is not None:
-            self.show_stats(stats)
-        if preview is None:
-            return
-        if isinstance(preview, str):
-            self.clear_preview(preview)
-        else:
-            self.show_preview(*preview)
 
     def watch_loop(self):
         gen = self.watch_gen
@@ -3510,8 +2459,9 @@ class App:
         last_loop = time.time()
         last_read = 0.0
         last_save = time.time()
-        potion_cells, last_potion_find, last_potion_check, potion_key = [], 0.0, 0.0, None
+        potion_cells, last_potion_find, potion_key = [], 0.0, None
         pstate = {}                       # 비약 종류별 알림 상태
+        ringer = Ringer()
         ends = BuffEnds()                 # 버프마다 끝날 시각
         mm_lost_at = None                 # 미니맵을 못 찾기 시작한 시각 (None = 보임)
         mm_told = False                   # 미니맵이 안 보인다고 이미 알렸는지
@@ -3519,7 +2469,6 @@ class App:
         last_map_change = 0.0             # 맵을 옮긴 시각 (룬이 사라진 게 맵 이동 때문인지 구분)
         cd_icon_seen = None               # 룬 쿨타임 아이콘이 직전에 보였는지 (None = 아직 모름)
         last_cd_check = 0.0
-        last_thumb = 0.0
         last_tag = 0.0                    # 왼쪽 아래 레벨·이름 마지막으로 읽은 시각
         loot = {"frag_at": 0.0, "frag": None}   # 조각: 마지막으로 읽은 값 (두 번 같아야 믿음)
         # 룬을 쓰면 25초 동안 1초마다 버프창을 보고 일반 룬인지 축복의 룬인지 센다
@@ -3554,7 +2503,7 @@ class App:
                         present = absent = 0
                         rune_on = False
                         rune = ("off", how or msg)
-                        preview = "룬 알림이 꺼져 있어요"
+                        preview = mm is not None and (mm, []) or "룬 알림이 꺼져 있어요"
                     else:
                         if mm is None:
                             rune = ("search", mmsg or msg)
@@ -3576,7 +2525,7 @@ class App:
                                 last_alert = now
                                 alert(cfg)
                             where = "직접 지정한 미니맵" if cfg.get("manual_region") else how
-                            rune = ("rune", f"{where}\n얼른 룬을 풀러 가요!") if rune_on else ("watch", where)
+                            rune = ("rune" if rune_on else "watch", where)
                             preview = (mm, blobs)
 
                     # --- 룬 쿨타임 아이콘: 없던 아이콘이 새로 생기면 방금 룬을 쓴 것 (미니맵을 놓쳤을 때 대비)
@@ -3696,33 +2645,36 @@ class App:
 
                     # --- 비약·부스터: 버프창에서 아이콘을 찾고, 노란 시간 글자가 설정한 시점 이하가 되면 알림
                     potion = {}
-                    if bright and now - last_potion_check > 2.0:
-                        # 2초마다 찾았던 자리에 아이콘이 그대로 있는지만 보고, 바뀌었거나 6초가 지나면 전체를 다시 찾는다
-                        # (전체 찾기 ~80ms → 자리 확인 ~1ms. 새로 먹은 비약은 늦어도 6초 안에 잡힌다)
+                    cells_now = []                         # 지금 이 화면에서 아이콘이 확인된 자리만 읽는다
+                    if bright:
+                        # 다른 버프가 생기거나 끝나면 아이콘이 옆 칸으로 밀린다 → 읽기 전에 매번 그 자리에 아이콘이 있는지 보고
+                        # (~0.3ms), 밀렸으면 바로 전체를 다시 찾는다 (~75ms, 1초에 한 번까지). 새로 먹은 비약은 늦어도 6초 안에 잡힌다
                         on_kinds = {k for row, (_, ks) in BUFF_ROWS.items()
                                     if row != "booster" and cfg["potion_settings"][row]["enabled"] for k in ks}
                         key = (frozenset(on_kinds), ui.shape)
-                        last_potion_check = now
                         if not on_kinds:
                             potion_cells = []                  # 꺼진 줄은 확인 안 함
-                        elif key != potion_key or now - last_potion_find > 6.0 or not potions_still_there(ui, potion_cells):
-                            potion_cells = find_potions(ui, on_kinds)
-                            last_potion_find, potion_key = now, key
+                        else:
+                            there = key == potion_key and potions_still_there(ui, potion_cells)
+                            since = now - last_potion_find
+                            if key != potion_key or since > 6.0 or (not there and since >= 1.0):
+                                potion_cells = find_potions(ui, on_kinds)
+                                last_potion_find, potion_key, there = now, key, True
+                            cells_now = potion_cells if there else []
                     for kind, (_, kinds) in BUFF_ROWS.items():
                         ps = cfg["potion_settings"][kind]
                         st = pstate.setdefault(kind, {"low": 0, "alerted": False, "last": 0.0, "low_seen": 0.0})
-                        cells = sorted(((x, y) for k, x, y in potion_cells if k in kinds), key=lambda c: (c[1], c[0])) \
+                        cells = sorted(((x, y) for k, x, y in cells_now if k in kinds), key=lambda c: (c[1], c[0])) \
                             if full is not None and ps["enabled"] else []      # 끄면 아이콘 · 남은 시간도 안 읽음
-                        icons, secs_list = [], []
+                        secs_list = []
                         for x, y in cells:
-                            icons.append(ui[y:y + 30, x:x + 30].copy())
                             if ui_s > 1.01:                    # 시간 글자는 원래 크기 그림에서 읽는다
                                 X, Y, n = round(x * ui_s), round(y * ui_s), round(30 * ui_s)
                                 secs_list.append(read_buff_seconds(full[Y:Y + n, X:X + n]))
                             else:
                                 secs_list.append(read_buff_seconds(full[y:y + 30, x:x + 30]))
-                        visible = {k for k, x, y in potion_cells if (x, y) in cells}
-                        for k, x, y in potion_cells:
+                        visible = {k for k, x, y in cells_now if (x, y) in cells}
+                        for k, x, y in cells_now:
                             t = secs_list[cells.index((x, y))] if (x, y) in cells else None
                             if t is not None:
                                 ends.seen(k, t, now)
@@ -3745,35 +2697,30 @@ class App:
                                         ends.tell(k)
                                 if st["low"] >= 2 and not st["alerted"]:
                                     st["alerted"], st["last"] = True, now
-                                    alert_potion(kind, ps.get("sound"))
+                                    ringer.ring(kind, ps.get("sound"), now)
                                 elif st["alerted"] and ps["repeat"] and now - st["last"] >= ps["repeat"]:
                                     st["last"] = now
-                                    alert_potion(kind, ps.get("sound"))
+                                    ringer.ring(kind, ps.get("sound"), now)
                             else:
                                 st["low"] = 0
                         if ps["enabled"] and bright and not st["alerted"]:
                             end = ends.missed(kinds, visible, ps["before"], now, 30 if kind == "booster" else 120)
                             if end is not None:                  # 아이콘이 가려진 채 알림 시점이 됨
                                 st["alerted"], st["last"], st["low_seen"] = True, now, end
-                                alert_potion(kind, ps.get("sound"))
+                                ringer.ring(kind, ps.get("sound"), now)
                         if st["alerted"] and now - st["low_seen"] > 5:     # 끝났거나 새로 씀
                             st["alerted"] = False
-                        potion[kind] = {"icons": icons, "secs": secs, "status": status, "active": active}
+                        if ps["enabled"] and kind != "booster":      # 잠깐 가려지거나 못 읽은 것은 화면에 티 내지 않는다
+                            if secs is not None:
+                                st["read_at"] = now
+                            elif now - st.get("read_at", 0.0) <= BUFF_HOLD_SECONDS:
+                                left = ends.left(kinds, now)
+                                if left is not None:
+                                    active, secs = True, left
+                                    status = "alert" if secs <= ps["before"] else "watch"
+                        potion[kind] = {"secs": secs, "status": status, "active": active}
 
-                    if full is not None and now - last_thumb > 5:     # 감시할 화면 미리보기 갱신
-                        small = cv2.resize(full, (160, max(1, int(full.shape[0] * 160 / full.shape[1]))))
-                        self.root.after(0, lambda im=small: self.update_source_card(im))
-                        last_thumb = now
-
-                    used = cfg.get("rune_used_at")
-                    cd_left = RUNE_COOLDOWN - (now - used) if used else None
-                    cd_on = cd_left is not None and 0 < cd_left and not rune_on
-                    pip = {"rune": rune[0], "rune_on": rune_on, "cd_on": cd_on,
-                           "cd_left": cd_left if cd_on else None, "cd_total": RUNE_COOLDOWN,
-                           "booster": potion.get("booster"), "booster_before": cfg["potion_settings"]["booster"]["before"],
-                           "buffs": {k: potion.get(k) for k in BUFF_ROWS if k != "booster"},
-                           "frag": self.stats.sol_erda if self.stats.frag_last is not None else None}
-                    self.post(rune, exp, preview, stats, potion, pip)
+                    self.post(rune, exp, preview, stats, potion)
                     time.sleep(cfg["interval"] if full is not None else 0.8)
                 except Exception:          # 한 번 오류가 나도 감시는 계속 (전에는 여기서 조용히 멈췄음)
                     log_error("감시 중 오류")
@@ -3812,91 +2759,10 @@ class App:
             self.cfg["bless_count"] += 1
         save_config(self.cfg)
 
-    def set_bless_count(self):
-        """PIP 의 축복 줄을 오른쪽 클릭: 축복의 룬 뒤로 일반 룬을 몇 번 풀었는지 직접 맞춘다."""
-        from tkinter import simpledialog
-        n = simpledialog.askinteger("축복의 룬", "마지막 축복의 룬 뒤로 일반 룬을 몇 번 풀었나요?\n"
-                                    "(모르면 취소 — 다음 축복의 룬을 먹으면 저절로 0부터 세요)",
-                                    parent=self.pip.win if self.pip else self.root, minvalue=0, maxvalue=20)
-        if n is not None:
-            self.cfg["bless_count"] = n
-            save_config(self.cfg)
-
     def mark_rune_used(self, at=None):
         """룬을 썼다: 지금부터 15분 세기. at=False 면 세기 취소."""
         self.cfg["rune_used_at"] = None if at is False else (at or time.time())
         save_config(self.cfg)
-
-    # ---- 설정 창
-    def open_settings(self):
-        if self.settings_win is not None and self.settings_win.winfo_exists():
-            self.settings_win.lift()
-            self.settings_win.focus_force()
-            return
-        dlg, f, seg = self.option_dialog("설정")
-        self.settings_win, ui = dlg, {}
-        self.settings_ui = ui
-
-        def section(text):
-            ctk.CTkLabel(dlg, text=text, font=f(12, True), text_color=C["accent_text"]).pack(anchor="w", padx=20, pady=(6, 2))
-
-        def switch(key, text, desc, command):
-            row = ctk.CTkFrame(dlg, fg_color=C["field"], corner_radius=12)
-            row.pack(fill="x", padx=20, pady=4)
-            txt = ctk.CTkFrame(row, fg_color="transparent")
-            txt.pack(side="left", fill="x", expand=True, padx=12, pady=8)
-            ctk.CTkLabel(txt, text=text, font=f(12, True), text_color=C["text"], anchor="w").pack(anchor="w")
-            ctk.CTkLabel(txt, text=desc, font=f(10), text_color=C["sub"], anchor="w").pack(anchor="w")
-            sw = ctk.CTkSwitch(row, text="", width=46, progress_color=C["accent"], button_color="#FFFFFF",
-                               button_hover_color="#FFFFFF", command=command)
-            sw.pack(side="right", padx=(8, 4))
-            ui[key] = sw
-
-        def choice(text, options, key, default, on_change):
-            row = ctk.CTkFrame(dlg, fg_color="transparent")
-            row.pack(fill="x", padx=20, pady=(6, 2))
-            ctk.CTkLabel(row, text=text, font=f(11), text_color=C["sub"]).pack(anchor="w")
-
-            def pick(label):
-                self.cfg[key] = options[label]
-                save_config(self.cfg)
-                on_change()
-            b = ctk.CTkSegmentedButton(row, values=list(options), command=pick, **seg)
-            b.set(next((k for k, v in options.items() if v == self.cfg.get(key, default)),
-                       next(k for k, v in options.items() if v == default)))
-            b.pack(anchor="w", pady=(4, 0))
-
-        section("시작")
-        switch("startup", "Windows 시작 시 자동 실행", "컴퓨터를 켜면 트레이에서 조용히 켜져요", self.toggle_startup)
-        switch("auto_start", "켜면 바로 감시 시작", "앱을 켜자마자 미니맵을 지켜봐요", self.toggle_auto_start)
-        section("PIP 창")
-        switch("pip", "PIP 창 보이기", "게임 위에 룬 · 부스터 · 비약 · 축복의 룬을 띄워요", lambda: self.toggle_pip())
-        switch("pip_frag", "PIP 에 조각 보이기", "오늘 얻은 솔 에르다 조각을 한 줄로 보여요", self.toggle_pip_frag)
-        choice("크기", {"작게": "small", "보통": "normal", "크게": "large", "아주 크게": "xlarge"},
-               "pip_size", "normal", self.rebuild_pip)
-        choice("투명도", {"불투명": "solid", "보통": "normal", "옅게": "light", "더 옅게": "lighter"},
-               "pip_alpha", "normal", self.apply_pip_alpha)
-
-        bar = ctk.CTkFrame(dlg, fg_color="transparent")
-        bar.pack(fill="x", padx=20, pady=(16, 16))
-        ctk.CTkLabel(bar, text=f"룬 알리미 {APP_VERSION}", font=f(10), text_color=C["gray"]).pack(side="left")
-        ctk.CTkButton(bar, text="닫기", width=70, height=32, corner_radius=16, font=f(12, True),
-                      fg_color=C["accent"], hover_color=C["accent_hover"], command=dlg.destroy).pack(side="right")
-        self.sync_settings()
-        dlg.after(50, lambda: (dlg.lift(), dlg.focus_force()))
-
-    def open_character(self):
-        """내 캐릭터 창 (넥슨 오픈 API 성장 기록)."""
-        if self.char_win is not None and self.char_win.exists():
-            self.char_win.lift()
-            return
-
-        def hunt_history():
-            h = dict(self.stats.history)
-            h[today_str()] = self.stats.snapshot()
-            return h
-        self.char_win = CharacterWindow(self, C, FONT, DATA_DIR, hunt_history, lambda: save_config(self.cfg),
-                                        on_change=self.update_portrait)
 
     def on_char_tag(self, level, ocr_name):
         """게임 왼쪽 아래에서 읽은 레벨·이름 (감시 중 10초마다). 계정 캐릭터 목록과 맞춰 두 번 연달아 같으면
@@ -3927,54 +2793,11 @@ class App:
                     self._fetching = False
             threading.Thread(target=work, daemon=True).start()
 
-    def update_portrait(self):
-        """사냥 기록 칸 왼쪽 큰 캐릭터 사진 · 이름 · 레벨. 게임에 접속한 캐릭터를 알아봤으면 그 캐릭터,
-        아니면 내 캐릭터 창에서 고른 캐릭터 (받아 둔 기록)."""
-        live = getattr(self, "live_char", None)
-        name = live[0] if live else self.cfg.get("nexon_character", "")
-        text, img = portrait_summary(DATA_DIR, name)
-        if live and (" · " not in (text or "") or f"Lv.{live[1]} " not in text):
-            text = f"{name} · Lv.{live[1]}"         # 기록이 없거나 옛 레벨 → 화면에서 읽은 레벨
-        if not text:
-            self.portrait_img.configure(image=None, text="👤", font=ctk.CTkFont(FONT, 40))
-            self.portrait_name.configure(text="내 캐릭터")
-            self.portrait_level.configure(text="눌러서 연결")
-            return
-        if img is not None:
-            big = img.resize((192, 192), Image.NEAREST)        # 도트 그림이라 뭉개지지 않게
-            self.portrait_ctk = ctk.CTkImage(big, size=(86, 86))
-            self.portrait_img.configure(image=self.portrait_ctk, text="")
-        else:                                                  # 다른 캐릭터로 바뀌었는데 그림이 아직 없음 (받는 중)
-            self.portrait_ctk = None
-            self.portrait_img.configure(image=None, text="👤", font=ctk.CTkFont(FONT, 40))
-        lv = text.split(" · ", 1)[1] if " · " in text else ""
-        self.portrait_name.configure(text=name if len(name) <= 8 else name[:7] + "…")
-        self.portrait_level.configure(text=lv)
-
-    def sync_settings(self):
-        """설정 창이 열려 있으면 스위치를 지금 상태에 맞춘다 (트레이 · PIP 버튼으로 바꿨을 때)."""
-        ui = self.settings_ui
-        if not ui or self.settings_win is None or not self.settings_win.winfo_exists():
-            return
-        for key, on in (("startup", get_startup()), ("auto_start", self.cfg.get("auto_start", True)),
-                        ("pip", self.pip is not None), ("pip_frag", self.cfg.get("pip_frag", True))):
-            ui[key].select() if on else ui[key].deselect()
-
-    def toggle_auto_start(self):
-        self.cfg["auto_start"] = not self.cfg.get("auto_start", True)
-        save_config(self.cfg)
-        self.sync_settings()
-
-    def toggle_pip_frag(self):
-        self.cfg["pip_frag"] = not self.cfg.get("pip_frag", True)
-        save_config(self.cfg)
-        self.sync_settings()
-
     def rebuild_pip(self):
         """PIP 크기를 바꾸면 새 크기로 다시 만든다 (위치는 그대로)."""
         if self.pip is not None:
             self.pip.destroy()
-            self.pip = PipWindow(self)
+            self.pip = self.make_pip()
 
     def apply_pip_alpha(self):
         if self.pip is not None:
@@ -3983,46 +2806,6 @@ class App:
             except Exception:
                 pass
 
-    # ---- 시작 프로그램
-    def toggle_startup(self):
-        on = not get_startup()
-        if not set_startup(on):
-            from tkinter import messagebox
-            messagebox.showerror("룬 알리미", "시작 프로그램 설정을 바꾸지 못했어요.", parent=self.root)
-        self.sync_settings()
-        if self.tray is not None:
-            try:
-                self.tray.update_menu()
-            except Exception:
-                pass
-        if self.root.state() == "withdrawn" and self.tray is not None:
-            try:
-                self.tray.notify("Windows 를 켜면 룬 알리미도 같이 켜져요." if on
-                                 else "이제 Windows 를 켜도 자동으로 켜지지 않아요.", "룬 알리미")
-            except Exception:
-                pass
-
-    # ---- PIP: 게임 위에 떠 있는 작은 창
-    def refresh_pip_btn(self):
-        on = self.pip is not None
-        self.pip_btn.configure(fg_color=C["accent"] if on else C["accent_soft"],
-                               hover_color=C["accent_hover"] if on else C["accent_hover_soft"],
-                               text_color="#FFFFFF" if on else C["accent_text"])
-        if getattr(self, "settings_ui", None):
-            self.sync_settings()
-
-    def toggle_pip(self, on=None):
-        on = (self.pip is None) if on is None else on
-        if on and self.pip is None:
-            self.pip = PipWindow(self)
-        elif not on and self.pip is not None:
-            self.pip.destroy()
-            self.pip = None
-        self.cfg["pip_enabled"] = on
-        save_config(self.cfg)
-        self.refresh_pip_btn()
-
-    # ---- 트레이: 창을 닫아도 계속 감시하고 소리를 낸다
     def start_tray(self):
         if pystray is None:
             return
@@ -4034,7 +2817,7 @@ class App:
             pystray.MenuItem("열기", lambda: self.root.after(0, self.show_window), default=True),
             pystray.MenuItem(lambda item: "감시 멈추기" if self.running else "감시 시작",
                              lambda: self.root.after(0, self.toggle)),
-            pystray.MenuItem("PIP 창 켜기/끄기", lambda: self.root.after(0, self.toggle_pip)),
+            pystray.MenuItem("작은 창 켜기/끄기", lambda: self.root.after(0, self.toggle_pip)),
             pystray.MenuItem("Windows 시작 시 자동 실행", lambda: self.root.after(0, self.toggle_startup),
                              checked=lambda item: get_startup()),
             pystray.MenuItem("끝내기", lambda: self.root.after(0, self.on_close)))
@@ -4053,39 +2836,6 @@ class App:
             self.tray.title = self.tray_title()
         except Exception:
             pass
-
-    def hide_to_tray(self):
-        if self.tray is None:              # 트레이를 못 쓰면 그냥 끈다
-            self.on_close()
-            return
-        self.sync_cfg()
-        self.stats.save()
-        self.root.withdraw()
-        if not self.tray_hint_shown:
-            self.tray_hint_shown = True
-            msg = ("창을 닫아도 계속 지켜보고 소리로 알려줄게요." if self.running
-                   else "감시는 꺼져 있어요. 아이콘을 눌러 다시 열 수 있어요.")
-            try:
-                self.tray.notify(msg + " 끄려면 아이콘을 오른쪽 클릭 → 끝내기", "룬 알리미")
-            except Exception:
-                pass
-
-    def show_window(self):
-        self.root.deiconify()
-        self.root.lift()
-        self.root.focus_force()
-
-    def on_close(self):
-        if self.tray is not None:
-            try:
-                self.tray.stop()
-            except Exception:
-                pass
-            self.tray = None
-        self.running = False
-        self.stats.save()
-        self.sync_cfg()
-        self.root.destroy()
 
     def run(self):
         self.root.mainloop()

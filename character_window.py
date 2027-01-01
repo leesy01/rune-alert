@@ -87,12 +87,15 @@ class GrowthStore:
     def __init__(self, data_dir):
         self.path = data_dir / "nexon_growth.json"
         self.key_path = data_dir / "nexon_api_key.txt"
+        self.lock = threading.Lock()
+        self.reload()
+
+    def reload(self):
         try:
             self.data = json.loads(self.path.read_text(encoding="utf-8"))
         except Exception:
             self.data = {}
         self.data.setdefault("characters", {})
-        self.lock = threading.Lock()
 
     def save(self):
         with self.lock:
@@ -285,6 +288,40 @@ def sync(api, store, name, on_status, days=BACKFILL_DAYS):
             store.save()
     store.save()
     return got
+
+
+GROWTH_LOCK = threading.Lock()       # 내 캐릭터 창과 뒤에서 받는 일이 기록 파일을 번갈아 쓰게
+
+
+def main_characters(data, name, n=4):
+    """큰 창의 '다른 캐릭터': 같은 서버에서 레벨 높은 순으로 n명."""
+    acc = data.get("account") or []
+    world = next((c.get("world") for c in acc if c["name"] == name), None)
+    out = [c for c in acc if c["name"] != name and (world is None or c.get("world") == world)]
+    return out[:n]
+
+
+def refresh_growth(data_dir, name):
+    """하루에 한 번: 레벨·전투력 기록과 다른 캐릭터 그림을 받는다. 키가 없거나 오늘 이미 받았으면 안 한다. 받았으면 True."""
+    store = GrowthStore(data_dir)
+    key = store.key()
+    if not key:
+        return False
+    with GROWTH_LOCK:
+        store.reload()
+        today = kst_today().isoformat()
+        if store.data.get("synced") == today and name:
+            return False
+        api = NexonApi(key)
+        chars = account_characters(api, store)
+        if not name or name not in [c["name"] for c in chars]:
+            return True                          # 캐릭터는 내 캐릭터 창에서 고른다
+        sync(api, store, name, lambda text: None)
+        for c in [{"name": name}] + main_characters(store.data, name):
+            fetch_portrait(data_dir, c["name"])
+        store.data["synced"] = today
+        store.save()
+    return True
 
 
 def daily_rows(ch, hunt_history, n):
@@ -857,6 +894,11 @@ class CharacterWindow:
         threading.Thread(target=self._work, daemon=True).start()
 
     def _work(self):
+        with GROWTH_LOCK:
+            self.store.reload()
+            self._work_locked()
+
+    def _work_locked(self):
         while True:
             name, key = self.name(), self.store.key()
             msg, setup_err, name_ = "", False, name

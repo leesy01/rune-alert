@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:; font-src 'self' file:">
+<title>룬 알리미</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="bar">
+    <div class="brand"><svg width="24" height="24" viewBox="0 0 40 40" aria-hidden="true"><path d="M11 1H29L39 11V29L29 39H11L1 29V11Z" fill="#1E5BFF"/><path d="M11 1H29L39 11H1Z" fill="#5FC8FF"/><path d="M1 11L11 1V39L1 29Z" fill="#3C8DFF"/><path d="M20 7L32 20L20 33L8 20Z" fill="#fff"/><path d="M20 7L32 20H20Z" fill="#CFF3FF"/><path d="M20 33L32 20H20Z" fill="#7FB6FF"/><path d="M20 33L8 20H20Z" fill="#B9DCFF"/></svg>룬 알리미</div>
+    <button id="source" class="plain" title="감시할 화면 바꾸기"><i class="dot"></i><span></span></button>
+    <div class="gap"></div>
+    <button id="update" class="chip new" hidden></button>
+    <div class="chip" id="vol"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#D5DAE6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9Z" fill="#D5DAE6"/><path class="wave" d="M17 9q2.5 3 0 6"/><path class="mute" d="M17 9.500l5 5M22 9.500l-5 5"/></svg><span class="name"></span><input type="range" min="0" max="100" step="1" aria-label="소리 크기"><output class="n"></output></div>
+    <label class="chip">작은 창 <button id="pip" class="sw" role="switch" aria-label="작은 창 보이기"></button></label>
+    <button id="settings" class="chip">설정</button>
+    <button id="toggle" class="chip main"></button>
+    <div class="win"><button id="min" aria-label="최소화"><svg viewBox="0 0 12 12"><path d="M1 6h10"/></svg></button><button id="max" aria-label="최대화"><svg viewBox="0 0 12 12"><path class="full" d="M1.500 1.500h9v9h-9z"/><path class="back" d="M3.500 3.500v-2h7v7h-2M1.500 3.500h7v7h-7z"/></svg></button><button id="close" aria-label="닫기 (트레이에서 계속 감시)"><svg viewBox="0 0 12 12"><path d="M1 1l10 10M11 1L1 11"/></svg></button></div>
+  </header>
+  <main>
+    <div class="col" id="left">
+      <div id="map"></div>
+      <section id="rune"></section>
+      <section id="bless"></section>
+      <section id="char"></section>
+      <section id="others"></section>
+    </div>
+    <div class="col" id="center">
+      <section id="alerts"></section>
+      <section id="level"></section>
+    </div>
+    <div class="col" id="right">
+      <section id="today"></section>
+      <section id="week"></section>
+      <section id="best"></section>
+    </div>
+  </main>
+  <footer id="exp"><i></i><div class="n"></div></footer>
+  <div id="frame"></div>
+  <div id="toast" role="status"></div>
+</div>
+<div id="pop" hidden></div>
+<dialog id="dlg"></dialog>
+<i class="edge" data-e="n"></i><i class="edge" data-e="s"></i><i class="edge" data-e="w"></i><i class="edge" data-e="e"></i><i class="edge" data-e="nw"></i><i class="edge" data-e="ne"></i><i class="edge" data-e="sw"></i><i class="edge" data-e="se"></i>
+<script src="app.js"></script>
+</body>
+</html>
